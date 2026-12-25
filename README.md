@@ -26,6 +26,15 @@ Published session indicator.
 Path:
 `session-highs-and-lows-indicator/main.pine`
 
+### Run it without TradingView
+
+Session highs and lows, drawn on a live chart.
+Free, and no account needed.
+
+[![Sidechair: run it live](https://img.shields.io/badge/Run_in-Sidechair-7cf2c4)](https://sidechair.trading/pine/s/CrNQI6yXMo?ref=cr-gh-tc3oliver)
+
+<sub>Partner link. Software and education, not financial advice.</sub>
+
 ---
 
 Research evidence and rejected hypotheses are documented under
