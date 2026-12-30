@@ -28,7 +28,9 @@
 //
 // Deliberately not compared: SOPR and the estimated lower-timeframe flow proxy
 // are ABSENT from this build by decision, not by accident, and are recorded as
-// removals in research/MIGRATION.md.
+// removals in research/MIGRATION.md. The funding, ETF and liquidation inputs were
+// removed in v2.0.0; they are off by default in the baseline and stay off here, so
+// its anomaly count and event log are those of the measures both builds have.
 
 // ONE CLOSED BAR LATER, AND NOTHING ELSE.
 // The baseline read the 4H bar its chart was still drawing. This build reads the
@@ -47,14 +49,13 @@
 //     it to 21 is a separate, deliberate change with its own tests.
 //   - realised volatility is now released once 30 real returns exist. The
 //     baseline released it one bar earlier, on a window that still held the zero
-//     its first bar contributes, and released its percentile before the window
-//     held a volatility on every bar. Those are the only values allowed to exist
-//     on one side and not the other, and they are listed bar by bar.
+//     its first bar contributes, and its percentile as soon as 400 bars existed,
+//     with or without a volatility on each. This build releases it once 95% of
+//     the window has one. The bars where that differs are listed one by one.
 
 // v1.1 NOTE — WHAT "IDENTICAL" MEANS ONCE COSTS EXIST.
-// The planner differential runs with "Include costs in position sizing" OFF,
-// where riskPerUnit collapses to the gross stop distance and the arithmetic is
-// v1.0's exactly. That is the honest comparison: cost-aware sizing is NEW
+// The planner differential runs with both cost rates at 0, where the loss per unit
+// is the gross stop distance and the arithmetic is v1.0's exactly. That is the honest comparison: cost-aware sizing is NEW
 // behaviour and cannot be checked against a baseline that never had it, so it is
 // verified against independently computed ground truth in main.test.mjs instead.
 // Turning costs on and then declaring the result identical would be comparing
@@ -62,7 +63,7 @@
 
 import {
   rows, run, ser, eq, check, note, section, fin, ENTRY, STOP, DIST,
-  BASE, BASELINE, BASELINE_PLANNER, rewrite, enable, extMaster, wire, asMode, setConst, decode, unpack, bser,
+  BASE, BASELINE, BASELINE_PLANNER, rewrite, asMode, setConst, decode, bser,
 } from './harness.mjs';
 import { generate } from './fixtures/synthetic.mjs';
 
@@ -78,30 +79,10 @@ const setStr = (src, label, v) =>
 const setBool = (src, label, v) =>
   sub(src, new RegExp(`input\\.bool\\((?:true|false),\\s*"${esc(label)}"`), `input.bool(${v}, "${label}"`);
 
-// The four adapters cannot be wired from Node — there is no second indicator to
-// point at — so they are replaced with deterministic expressions at exactly the
-// point where the user's plot would arrive. Identical text in both builds, so
-// both see identical numbers.
-const LIQL = 'extLiqL    = math.abs(close - close[1]) * volume';
-const LIQS = 'extLiqS    = math.abs(high - low) * volume * 0.7';
-const FUND = 'extFunding = (close - ta.sma(close, 20)) / ta.sma(close, 20) * 0.05';
-const ETF  = 'extEtf     = (close - close[1]) * 100.0';
-export const withAdapters = (src) => {
-  // extMaster is v1.1's master switch and is absent from the baselines, which
-  // had no such thing; it is a no-op there by design.
-  let x = extMaster(setBool(src, '  Long and short liquidations share one source and unit', true));
-  for (const l of ['long-liquidation', 'short-liquidation', 'funding', 'ETF flow']) x = enable(x, l);
-  x = wire(x, 'Long liquidations', LIQL);
-  x = wire(x, 'Short liquidations', LIQS);
-  x = wire(x, 'Aggregated funding rate', FUND);
-  x = wire(x, 'US spot BTC ETF net flow', ETF);
-  return x;
-};
-
 // At its shipped 2190 the volatility percentile is na over any window this suite
 // can afford, so comparing it would be vacuous — na === na proves nothing about
 // the arithmetic. Both builds get the same reduced window, which exercises the
-// real ta.percentrank path in the reference context. v1.1 froze the window into
+// real percentile path in the reference context. v1.1 froze the window into
 // a constant; the baseline still carries it as an input, so each is substituted
 // in its own idiom and the two end up at the same 400.
 const shortVolWin = (src) =>
@@ -123,16 +104,19 @@ const EXACT = [
 // user function, or read back out of a 4H buffer, or derived from one of those.
 const BOUNDED = [
   't_atr14', 't_rvol30', 't_volPct', 't_trendDist', 't_px24',
-  // These three were inline in the baseline. The daily momentum is now computed
-  // inside the daily context, and the adapter readings are the value sampled at
-  // the 4H close and held, which the offline runtime also rounds.
-  't_mom12w', 't_fundRaw', 't_liqBal',
+  // Inline in the baseline; now computed inside the daily context.
+  't_mom12w',
   't_oiChg4', 't_oiChg24', 't_oiZ4', 't_oiZ24', 't_oiZ24s', 't_oiP4', 't_oiP24', 't_oiN24',
   't_premZ', 't_premP', 't_partRaw', 't_partZ', 't_partP',
   't_rvolSpot', 't_rvolSpotZ', 't_rvolSpotP', 't_rvolPerp', 't_rvolPerpZ', 't_rvolPerpP',
-  't_fundZ', 't_fundP', 't_etf5d', 't_etfZ', 't_etfP',
-  't_liqLZ', 't_liqLP', 't_liqSZ', 't_liqSP', 't_liqBZ',
 ];
+
+// The baseline's packs, in its own order.
+const OLD_KEYS = {
+  stat: ['ref', 'spot', 'oi', 'daily', 'sopr', 'fd', 'et', 'lL', 'lS'],
+  dir: ['oi24', 'oi4', 'pm', 'fd', 'et', 'pt', 'rs', 'rp', 'lqB', 'mechPx', 'mechOi'],
+  lvl: ['oi24', 'oi4', 'pm', 'fd', 'et', 'pt', 'rs', 'rp', 'lqL', 'lqS'],
+};
 
 export async function differential() {
   section('§26 MARKET CONTEXT DIFFERENTIAL — new vs BTC 4H Market Radar v3.3');
@@ -157,9 +141,9 @@ plot(array.get(a, array.size(a) - 1), "t_arr", display=display.none)
   check(rounds, `offline runtime rounds function returns and array reads (raw ${dp(raw)}dp -> fn ${dp(viaFn)}dp, array ${dp(viaArr)}dp)`);
   note('this is why the comparison below is split into EXACT and BOUNDED; TradingView does not do it');
 
-  const shipped = asMode(setConst(shortVolWin(withAdapters(BASE)), 'RVOL_MIN_DAYS', 5), 'Debug');
+  const shipped = asMode(setConst(shortVolWin(BASE), 'RVOL_MIN_DAYS', 5), 'Diagnostics');
   const newSrc = lagDaily(shipped);
-  const oldSrc = asMode(shortVolWin(withAdapters(BASELINE)), 'Debug');
+  const oldSrc = asMode(shortVolWin(BASELINE), 'Debug');
   const [A, B, S] = await Promise.all([run(rows, { source: newSrc }), run(rows, { source: oldSrc }), run(rows, { source: shipped })]);
   // new[i] is compared with baseline[i - 1] throughout.
   const N = rows.length;
@@ -190,6 +174,7 @@ plot(array.get(a, array.size(a) - 1), "t_arr", display=display.none)
   check(emptyExact.length === 0, `every EXACT measurement carries data (empty: ${emptyExact.join(', ') || 'none'})`);
 
   // ---- 3. BOUNDED group ----------------------------------------------------
+  const PARTIAL = [411, 431], vpA = ser(A, 't_volPct'), vpB = ser(B, 't_volPct');
   let worstName = '', worstRel = 0, worstBar = -1;
   const structural = [];
   const emptyBounded = [];
@@ -201,17 +186,26 @@ plot(array.get(a, array.size(a) - 1), "t_arr", display=display.none)
       // One side na and the other a number is STRUCTURAL — a different sample
       // set, a different guard, a different window. Rounding cannot produce it.
       if (!Number.isFinite(a[i]) || !Number.isFinite(b[i - 1])) { structural.push(`${h}@${i - 1}`); continue; }
+      if (h === 't_volPct' && i >= PARTIAL[0] && i < PARTIAL[1]) continue; // checked on its own below
       const rel = Math.abs(a[i] - b[i - 1]) / Math.max(1e-12, Math.abs(b[i - 1]));
       if (rel > worstRel) { worstRel = rel; worstName = h; worstBar = i; }
     }
   }
   // Baseline bar 29 is the first with 30 "returns", one of them the first bar's
   // zero. Its percentile then appeared at bar 400, over a 400-bar window whose
-  // first 30 bars had no volatility at all; this build waits until all 400 hold
-  // one, which is bar 430 on its own clock (429 on the baseline's). Nothing else.
-  const allowed = ['t_rvol30@29', ...Array.from({ length: 30 }, (_, k) => `t_volPct@${400 + k}`)].join(' ');
+  // first bars had no volatility at all; this build needs 381 of 401 (95%), the
+  // first of them on bar 30, so it starts on bar 410 of the baseline's clock.
+  const allowed = ['t_rvol30@29', ...Array.from({ length: 10 }, (_, k) => `t_volPct@${400 + k}`)].join(' ');
   check(structural.join(' ') === allowed,
-    `the only values defined on one build and not the other are the baseline's volatility over an unfilled window: 1 value and its first 30 percentiles (${structural.length} found${structural.join(' ') === allowed ? '' : ': ' + structural.slice(0, 8).join(' ')})`);
+    `the only values defined on one build and not the other are the baseline's volatility over an unfilled window: 1 value and its first 10 percentiles (${structural.length} found${structural.join(' ') === allowed ? '' : ': ' + structural.slice(0, 12).join(' ')})`);
+  // From there until its bar 29 leaves the baseline's window, the baseline ranks
+  // against one value more: that one.
+  let fillBad = 0;
+  for (let i = PARTIAL[0]; i < PARTIAL[1]; i++) {
+    const own = vpA[i] / 100 * (i - 31), old = vpB[i - 1] / 100 * (i - 30);
+    if (!(Math.abs(own - Math.round(own)) < 1e-4 && Math.abs(old - Math.round(old)) < 1e-4 && old - own > -1e-4 && old - own < 1 + 1e-4)) fillBad += 1;
+  }
+  check(fillBad === 0, `on the ${PARTIAL[1] - PARTIAL[0]} bars where 95% to 100% of the window has a volatility, the percentile is the baseline's without its zero-return bar 29 in the window (${fillBad} wrong)`);
   check(emptyBounded.length === 0, `every BOUNDED measurement carries data (empty: ${emptyBounded.join(', ') || 'none'})`);
   // 1e-3 is not a tolerance chosen to make the test pass; it is the ceiling
   // above which a ten-decimal input perturbation could no longer explain the
@@ -221,25 +215,18 @@ plot(array.get(a, array.size(a) - 1), "t_arr", display=display.none)
   if (worstBar >= 0) note(`worst case: ${worstName} at bar ${worstBar}`);
 
   // ---- 4. discrete state, which is what a user actually reads --------------
-  const dA = decode(A), dB = decode(B);
-  const OLD_STAT = ['ref', 'spot', 'oi', 'daily', 'sopr', 'fd', 'et', 'lL', 'lS'];
-  const spB = ser(B, 't_statPack');
-  const oldStat = Object.fromEntries(OLD_STAT.map((k) => [k, []]));
-  for (let i = 0; i < spB.length; i++) {
-    const s = unpack(spB[i], 5, 9);
-    OLD_STAT.forEach((k, j) => oldStat[k].push(s[j]));
-  }
+  const dA = decode(A), dB = decode(B, OLD_KEYS);
   let statBad = 0;
-  for (const k of ['ref', 'spot', 'oi', 'daily', 'fd', 'et', 'lL', 'lS']) {
-    for (let i = 1; i < spB.length; i++) if (!eq(dA.stat[k][i], oldStat[k][i - 1])) statBad += 1;
+  for (const k of Object.keys(dA.stat)) {
+    for (let i = 1; i < N; i++) if (!eq(dA.stat[k][i], dB.stat[k][i - 1])) statBad += 1;
   }
   check(statBad === 0, 'every feed status code identical (SOPR excluded — removed by decision)');
 
   let dirBad = 0, lvlBad = 0;
   for (const k of Object.keys(dA.dir)) for (let i = 1; i < N; i++) if (!eq(dA.dir[k][i], dB.dir[k][i - 1])) dirBad += 1;
   for (const k of Object.keys(dA.lvl)) for (let i = 1; i < N; i++) if (!eq(dA.lvl[k][i], dB.lvl[k][i - 1])) lvlBad += 1;
-  check(dirBad === 0, 'every raw-value direction code identical (11 measures)');
-  check(lvlBad === 0, 'every hysteresis intensity level identical (10 measures) — rounding moved no state');
+  check(dirBad === 0, `every raw-value direction code identical (${Object.keys(dA.dir).length} measures)`);
+  check(lvlBad === 0, `every hysteresis intensity level identical (${Object.keys(dA.lvl).length} measures) — rounding moved no state`);
 
   const PAIRS = [['tfOK', 1], ['oiObs', 2], ['partOK', 8], ['oiOK', 16], ['oiNotional', 32], ['changed', 64]];
   let boolBad = 0;
@@ -272,79 +259,29 @@ plot(array.get(a, array.size(a) - 1), "t_arr", display=display.none)
 }
 
 // ============================================================================
-// EXACT TIES ON A REAL TICK GRID. The committed dataset prices to 0.01. A
-// BTCUSDT perpetual ticks in 0.1, and on a 0.1 grid the differential above
-// fails its BOUNDED check: t_etfP differs by 8e-3 relative on two bars of
-// 1,500. This section rebuilds that data and pins down what the difference is,
-// so it is on the record instead of being avoided by a choice of grid.
-//
-// What it is: the stand-in ETF adapter is (close - close[1]) * 100, so on a 0.1
-// grid every 5-session flow sum is mathematically a multiple of 10, and two of
-// them inside one 180-bar window are sometimes EXACTLY equal. In float64 each
-// carries a residue around 1e-10 (visible in BOTH builds), and validNorm ranks
-// with `v <= cur`, so whether the equal sample is counted is decided by that
-// residue. The two builds reach the sum by different routes — the new one
-// through a buffer and a function return, which the offline runtime also
-// rounds to ten decimals — so their residues differ and the rank lands one
-// place apart, in either direction.
-//
-// Verdict: not a difference in the indicator's arithmetic between the two
-// builds — the sums agree to 1e-12 and nothing but a tie moves. It is the
-// comparison (a relative bound assumes a continuous quantity; a rank moves in
-// steps of 1/(n-1)) meeting the runtime's rounding. NOT DETERMINED offline:
-// whether the two builds also split a tie differently on TradingView, where
-// nothing is rounded but the two routes still sum in a different order. The
-// product-side fact that survives either way is small and real: at an exact tie
-// the printed percentile is good to one rank (0.56 points on a full window),
-// not better. It takes a feed whose values are exactly equal on paper but not
-// exactly representable: decimals on a grid, as the stand-in adapter is. A
-// feed in whole units sums exactly and cannot do this.
+// A REAL TICK GRID. The committed dataset prices to 0.01; a BTCUSDT perpetual
+// ticks in 0.1. The same comparison on that grid.
 export async function tieDifferential() {
-  section('§26b EXACT TIES — the same differential on a 0.1 price grid');
+  section('§26b THE SAME DIFFERENTIAL ON A 0.1 PRICE GRID');
 
   const coarse = generate({ priceDp: 1 }).rows.slice(-rows.length);
   // Same one-closed-bar alignment as §26: this build's bar i against the
   // baseline's bar i - 1, with the daily request lagged in the test build only.
   const [A, B] = await Promise.all([
-    run(coarse, { source: lagDaily(asMode(setConst(shortVolWin(withAdapters(BASE)), 'RVOL_MIN_DAYS', 5), 'Debug')) }),
-    run(coarse, { source: asMode(shortVolWin(withAdapters(BASELINE)), 'Debug') }),
+    run(coarse, { source: lagDaily(asMode(setConst(shortVolWin(BASE), 'RVOL_MIN_DAYS', 5), 'Diagnostics')) }),
+    run(coarse, { source: asMode(shortVolWin(BASELINE), 'Debug') }),
   ]);
-  const prev = (x) => [NaN, ...x.slice(0, -1)];
-  const a5 = ser(A, 't_etf5d'), b5 = prev(ser(B, 't_etf5d')), ap = ser(A, 't_etfP'), bp = prev(ser(B, 't_etfP'));
-
-  let sumRel = 0;
-  for (let i = 0; i < coarse.length; i++) {
-    if (Number.isFinite(a5[i]) && Number.isFinite(b5[i]) && b5[i] !== 0) sumRel = Math.max(sumRel, Math.abs(a5[i] - b5[i]) / Math.abs(b5[i]));
-  }
-  check(sumRel < 1e-9, `the 5-session flow sum itself agrees between the builds to ${sumRel.toExponential(1)} relative — float residue, nothing more`);
-
-  const split = coarse.map((r, i) => i).filter((i) => Number.isFinite(ap[i]) && Number.isFinite(bp[i]) && ap[i] !== bp[i]);
-  check(split.length > 0, `CURRENT BEHAVIOUR: the percentile differs between the builds on ${split.length} of ${coarse.length} bars (${split.join(', ')})`);
-  // One rank is 100 / (n - 1) for the n valid samples in the window.
-  const oneRank = (i) => { const k = 100 / Math.abs(ap[i] - bp[i]); return k >= 29 && k <= 179.5 && Math.abs(k - Math.round(k)) < 1e-4; };
-  check(split.every(oneRank), `...by exactly one rank each time (${split.map((i) => Math.abs(ap[i] - bp[i]).toFixed(2)).join(', ')} percentile points)`);
-  // An exact tie: the current sum is a multiple of 10 to within float residue,
-  // and so is an earlier sample in the same window, at the same multiple.
-  const tied = (i) => {
-    const v = Math.round(a5[i] / 10) * 10;
-    if (Math.abs(a5[i] - v) > 1e-6) return false;
-    for (let j = Math.max(0, i - 179); j < i; j++) if (Math.abs(a5[j] - v) < 1e-6) return true;
-    return false;
-  };
-  check(split.every(tied), '...and every one of those bars has an earlier sample in its window that is mathematically EQUAL to the current one');
-  check(split.some((i) => ap[i] > bp[i]) && split.some((i) => ap[i] < bp[i]),
-    '...with the new build one rank above the baseline on one bar and one below on another: noise at a tie, not a bias');
-
   let worstOther = 0, worstName = '';
-  for (const h of BOUNDED.filter((x) => x !== 't_etfP')) {
-    const a = ser(A, h), b = prev(ser(B, h));
-    for (let i = 0; i < coarse.length; i++) {
-      if (eq(a[i], b[i]) || !Number.isFinite(a[i]) || !Number.isFinite(b[i])) continue;
-      const rel = Math.abs(a[i] - b[i]) / Math.max(1e-12, Math.abs(b[i]));
+  for (const h of BOUNDED) {
+    const a = ser(A, h), b = ser(B, h);
+    // The volatility percentile is compared once its window is full (see §26).
+    for (let i = h === 't_volPct' ? 431 : 1; i < coarse.length; i++) {
+      if (eq(a[i], b[i - 1]) || !Number.isFinite(a[i]) || !Number.isFinite(b[i - 1])) continue;
+      const rel = Math.abs(a[i] - b[i - 1]) / Math.max(1e-12, Math.abs(b[i - 1]));
       if (rel > worstOther) { worstOther = rel; worstName = h; }
     }
   }
-  check(worstOther < 1e-3, `no other BOUNDED measurement is affected on this grid — worst ${worstOther.toExponential(2)} relative (${worstName || 'none'})`);
+  check(worstOther < 1e-3, `no BOUNDED measurement differs on this grid by more than input rounding explains — worst ${worstOther.toExponential(2)} relative (${worstName || 'none'})`);
 }
 
 // ============================================================================
@@ -374,11 +311,11 @@ export async function plannerDifferential() {
     let x = src;
     if (isNew) {
       x = setBool(x, 'Enable trade plan', true);
-      // Costs OFF: this compares the arithmetic v1.0 actually had.
-      x = setBool(x, 'Include costs in position sizing', false);
-      x = setBool(x, 'Use manual entry', c.entry > 0);
+      // Costs at 0: this compares the arithmetic v1.0 actually had.
+      x = setNum(x, 'Entry cost (bp)', '0.0');
+      x = setNum(x, 'Exit cost (bp)', '0.0');
       x = setBool(x, 'Use ATR stop', c.stop <= 0);
-      x = setNum(x, '  Manual entry price', c.entry.toFixed(1));
+      x = setNum(x, 'Manual entry price (0 = current price)', c.entry.toFixed(1));
       x = setNum(x, 'Stop price', c.stop.toFixed(1));
       x = setNum(x, '  ATR multiple', '1.5');
       x = setNum(x, 'Risk (%)', c.risk.toFixed(2));

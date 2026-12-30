@@ -17,7 +17,7 @@
 import { pathToFileURL } from 'node:url';
 import {
   run, ser, eq, fin, check, note, section, results, CHART, ALT,
-  BASE, RAW, asMode, setConst, setInput, readTable, bser, decode, buildSeries, dailyOf, dailySeries, enable, extMaster, wire,
+  BASE, RAW, asMode, setConst, readTable, bser, decode, buildSeries, dailyOf, dailySeries,
 } from './harness.mjs';
 import { generate, START } from './fixtures/synthetic.mjs';
 
@@ -131,6 +131,30 @@ const O = {
   // average starts again from the next usable bar and exists once `len` of them
   // follow each other. The first bar of a run has no previous close to range
   // against, so its true range is high minus low.
+  // The rank of the last 30 returns' volatility among those of the `len` bars before
+  // it, by timestamp. Bars without one are skipped; under 95% of the window there is
+  // no rank.
+  vol: (rows, len) => {
+    const m = mapOf(rows), rv = new Map(), out = new Map();
+    for (const { t } of rows) {
+      const c = Array.from({ length: 31 }, (_, k) => m.get(t - (30 - k) * H4)?.close);
+      if (!c.every((x) => x > 0)) continue;
+      const r = c.slice(1).map((x, k) => Math.log(x / c[k])), a = r.reduce((s, x) => s + x, 0) / 30;
+      rv.set(t, Math.sqrt(r.reduce((s, x) => s + (x - a) ** 2, 0) / 30));
+    }
+    for (const [t, v] of rv) {
+      const xs = Array.from({ length: len }, (_, k) => rv.get(t - (k + 1) * H4)).filter((x) => x !== undefined);
+      if (xs.length + 1 >= 0.95 * (len + 1)) out.set(t, (100 * xs.filter((x) => x <= v).length) / xs.length);
+    }
+    return out;
+  },
+  // The 30 days ending at T: 180 bars, all of them present, or nothing.
+  range: (m, T) => {
+    const w = Array.from({ length: 180 }, (_, k) => m.get(T - k * H4));
+    if (!w.every((r) => r && r.close > 0)) return { hi: NaN, lo: NaN, pos: NaN };
+    const hi = Math.max(...w.map((r) => r.high)), lo = Math.min(...w.map((r) => r.low));
+    return { hi, lo, pos: hi > lo ? (100 * (w[0].close - lo)) / (hi - lo) : NaN };
+  },
   atr: (rows, len = 14) => {
     const out = new Map();
     let a = NaN, sum = 0, n = 0, prev = null;
@@ -189,7 +213,9 @@ function against(sc, hook, oracle, { tol = 1e-8, needs = ['ref'] } = {}) {
   return [n, bad, first];
 }
 const row = (ctx, name) => readTable(ctx).find((l) => l.startsWith(name + ' |')) ?? '(row absent)';
-const head = (ctx) => readTable(ctx)[1] ?? '';
+const titleOf = (lines) => lines.find((l) => l.startsWith('BTC 4H CONTEXT')) ?? '(no title)';
+const head = (ctx) => titleOf(readTable(ctx));
+const stamp = (t) => `closed ${new Date(t).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
 
 // Everything the context computes, read on every chart timeframe.
 const FIELDS = [
@@ -199,6 +225,7 @@ const FIELDS = [
   't_rvolSpot', 't_rvolSpotZ', 't_rvolSpotP', 't_rvolPerp', 't_rvolPerpZ', 't_rvolPerpP',
   't_trSt', 't_oi24St', 't_trendScore', 't_anomCount', 't_evPush', 't_evDup',
   't_statPack', 't_dirPack', 't_lvlPack', 'x_rT', 'x_spotT', 'x_oiT', 'x_premN', 'x_dSma200',
+  't_rngHi', 't_rngLo', 't_rngPos',
 ];
 const tryConst = (src, name, v) => { try { return setConst(src, name, v); } catch { return src; } };
 
@@ -225,6 +252,7 @@ async function parityChecks() {
     }
     check(bad === 0, `${label} chart equals the 4H chart on all ${FIELDS.length} fields at every bar (${n} comparisons, ${bad} differ)`);
     if (first) note(first);
+    check(head(ctx) === head(four) && head(ctx).includes(stamp(rows.at(-1).t)), `${label}: the title is the 4H chart's, word for word, with the close time of the last closed 4H bar (${head(ctx)})`);
     const empty = FIELDS.filter((f) => !live.has(f));
     check(empty.length === 0, `${label}: every compared field carries data, so equal is not "both empty" (empty: ${empty.join(', ') || 'none'})`);
     return { ctx, four, bars };
@@ -315,15 +343,6 @@ async function repaintChecks() {
   check(badL === 0, `1H chart: cutting the data two hours into a 4H bar leaves all ${nL} earlier values identical`);
   if (firstL) note(firstL);
 
-  // An adapter is a chart-timeframe plot. Its sample for a closed context bar is
-  // the value it held when that bar closed, not the one on the forming bar.
-  let fund = enable(extMaster(SRC), 'funding');
-  fund = wire(fund, 'Aggregated funding rate', 'extFunding = (close - open) / open * 0.01');
-  const fa = (await scene({ chart: rows, source: fund })).ctx, fb = (await scene({ chart: moved, source: fund })).ctx;
-  const ra = ser(fa, 't_fundRaw')[399], rb = ser(fb, 't_fundRaw')[399];
-  check(Number.isFinite(ra) && eq(ra, rb), `external adapter: the forming bar's plot value does not reach the reading (${ra} vs ${rb})`);
-  const wantFund = ((buildSeries(rows)[ALT][398].close - buildSeries(rows)[ALT][398].open) / buildSeries(rows)[ALT][398].open) * 0.01;
-  check(near(ra, wantFund, 1e-9), 'external adapter: the sample is the plot value on the last closed chart bar');
 }
 
 // ============================================================================
@@ -376,17 +395,8 @@ async function windowChecks() {
   check(rows[held].t === whole[GAP + 1].t && sc.d.stat.ref[held] === 3 && sc.d.stat.spot[held] === 3,
     'on the chart bar after the outage every feed reads 1 BAR OLD: it holds the bar before the missing one and says so');
 
-  // The volatility percentile, at a window short enough to test.
-  const short = setConst(SRC, 'VOL_PCT_WIN', 60);
-  const v = await scene({ chart: rows, source: asMode(short, 'Detailed') });
-  const vp = v.v('t_volPct');
-  check(Number.isFinite(vp[after - 1]) && count(vp, after, after + 90) === 0,
-    'the volatility percentile is withheld until its whole window is consecutive again (60 + 30 bars), not ranked across the gap');
-  check(/INSUFFICIENT SAMPLE/.test(row(v.ctx, 'VOLATILITY')), `...and the row says INSUFFICIENT SAMPLE rather than NORMAL (${row(v.ctx, 'VOLATILITY')})`);
-  const clean = await scene({ chart: whole, source: short });
-  const firstVp = clean.v('t_volPct').findIndex(Number.isFinite);
-  check(clean.v('x_rT')[firstVp] === whole[90].t && Number.isFinite(clean.v('t_volPct').at(-1)),
-    'with no bar missing it appears on the first bar with 60 + 30 consecutive returns behind it, and stays');
+  await volChecks();
+  await rangeChecks();
 
   // The normalisation window is 30 DAYS. Two days of missing bars leave 168
   // samples in it, not 180 reaching two days further back.
@@ -420,6 +430,75 @@ async function windowChecks() {
   if (firstD) note(firstD);
 }
 
+// THE VOLATILITY PERCENTILE KEEPS ITS 365 DAYS AND SKIPS WHAT IS MISSING. One
+// missing 4H bar takes 31 volatilities with it (its own and the 30 whose returns
+// cross it), so at a 700-bar window, 5% is 35 bars: one missing bar or four in a row
+// stay above the floor, six in a row do not.
+async function volChecks() {
+  const LEN = 700, GAP = 760, src = setConst(SRC, 'VOL_PCT_WIN', LEN);
+  const study = async (n, gone, source = src) => {
+    const rows = outage(mk(n), ...gone), want = O.vol(rows, LEN), sc = await scene({ chart: rows, source });
+    const [k, bad, first] = against(sc, 't_volPct', (T) => want.get(T), { tol: 1e-6 });
+    const v = sc.v('t_volPct'), at = new Map(sc.v('x_rT').map((T, i) => [(T - T0) / H4, v[i]]));
+    return { sc, k, bad, first, v: (i) => at.get(i) ?? NaN };
+  };
+  const exact = (c, msg) => { check(c.bad === 0 && c.k > 800, `${msg}: equal to the oracle's rank, or absent with it (${c.k} bars, ${c.bad} wrong)`); if (c.first) note(c.first); };
+
+  const clean = await study(860, []);
+  exact(clean, 'volatility percentile, no bar missing');
+  // 666 of 701 is 95%: the 666th volatility is bar 30 + 665.
+  check(Number.isNaN(clean.v(694)) && Number.isFinite(clean.v(695)), '...and it first appears with 95% of its window behind it, not before');
+
+  const one = await study(860, [GAP]);
+  exact(one, 'one bar missing');
+  check(Number.isFinite(one.v(GAP - 1)) && Array.from({ length: 30 }, (_, k) => one.v(GAP + 1 + k)).every(Number.isNaN) && Number.isFinite(one.v(GAP + 31)),
+    '...absent while there is no current volatility, and back on the first bar that has one: 31 bars after the missing one, not a window later');
+
+  const four = await study(860, [0, 1, 2, 3].map((k) => GAP + k));
+  exact(four, 'four bars missing in a row');
+  check(Number.isFinite(four.v(GAP + 34)) && Number.isNaN(four.v(GAP + 33)), '...and it too is back on the first bar with a current volatility');
+
+  const six = await study(1480, [0, 1, 2, 3, 4, 5].map((k) => GAP + k));
+  exact(six, 'six bars missing in a row, under 95%');
+  const rv = six.sc.v('t_rvol30').at(-1);
+  const backAt = Array.from({ length: 1480 }, (_, i) => i).find((i) => i > GAP + 6 && Number.isFinite(six.v(i)));
+  check(Number.isFinite(rv) && Number.isNaN(six.v(GAP + 36)) && Number.isNaN(six.v(1400)) && backAt === GAP + LEN + 1,
+    `...absent although the current volatility exists, until enough of the gap has left the window (bar ${backAt})`);
+  const low = await study(900, [0, 1, 2, 3, 4, 5].map((k) => GAP + k), asMode(src, 'Market detail'));
+  check(/INSUFFICIENT SAMPLE/.test(row(low.sc.ctx, 'VOLATILITY')), `...and the row says INSUFFICIENT SAMPLE rather than NORMAL (${row(low.sc.ctx, 'VOLATILITY')})`);
+  const dec = await study(900, [0, 1, 2, 3, 4, 5].map((k) => GAP + k));
+  check(/Cannot compute/.test(row(dec.sc.ctx, 'VOLATILITY')), `...in Decision, Cannot compute (${row(dec.sc.ctx, 'VOLATILITY')})`);
+  check(/^VOL_PCT_WIN = 2190 /m.test(RAW) && /^VOL_MIN    = 0\.95 /m.test(RAW), 'shipped: 2,190 bars (365 days) and 95% of them');
+}
+
+// THE 30-DAY RANGE needs every one of its 180 bars: a missing one may have held the
+// high or the low.
+async function rangeChecks() {
+  const GAP = 250, whole = mk(480), rows = outage(whole, GAP), m = mapOf(rows);
+  const sc = await scene({ chart: rows }), rT = sc.v('x_rT'), hi = sc.v('t_rngHi');
+  for (const [hook, key] of [['t_rngHi', 'hi'], ['t_rngLo', 'lo'], ['t_rngPos', 'pos']]) {
+    const [n, bad, first] = against(sc, hook, (T) => O.range(m, T)[key]);
+    check(n > 450 && bad === 0 && fin(sc.v(hook)).length > 100, `30D RANGE ${key}: the oracle's over 180 closed 4H bars, or absent (${n} bars, ${bad} wrong)`);
+    if (first) note(first);
+  }
+  const pos = fin(sc.v('t_rngPos')), at = (k) => hi[rT.findIndex((t) => t === whole[k].t)];
+  check(pos.every((v) => v >= 0 && v <= 100), `...with the last closed bar inside the range, so the position never leaves 0-100% (${pos.length} bars)`);
+  check(Number.isNaN(at(178)) && Number.isFinite(at(179)) && Number.isFinite(at(GAP - 1)) && Number.isNaN(at(GAP + 1)) && Number.isNaN(at(GAP + 179)) && Number.isFinite(at(GAP + 180)),
+    'one bar missing: absent from the next bar until the gap has left the 30 days, and back on the first bar after that');
+
+  const text = async (r, mode) => row((await scene({ chart: r, source: asMode(SRC, mode) })).ctx, '30D RANGE');
+  const last = O.range(m, whole[478].t);
+  for (const mode of ['Decision', 'Market detail']) {
+    const ok = await text(rows, mode), gap = await text(rows.slice(0, 400), mode), few = await text(whole.slice(0, 100), mode);
+    check(new RegExp(`last 4H close at ${last.pos.toFixed(0)}(\\.0+)?%`).test(ok), `${mode}: the row names the price it uses and where it sits (${ok})`);
+    check(/cannot compute/i.test(gap) && /missing data/.test(gap) && !/%/.test(gap) && /missing data/.test(few), `${mode}, a bar missing or under 30 days loaded: it says cannot compute, and that data is missing (${gap})`);
+    const still = await text(whole.map((r) => ({ ...r, open: 50000, high: 50000, low: 50000, close: 50000 })), mode);
+    check(/cannot compute/i.test(still) && /high equals the low/.test(still) && !/NaN|Infinity|%/.test(still), `${mode}, no price movement at all: no percentage is shown (${still})`);
+  }
+  // Offline 0/0 is as empty as a reading that was never computed, so the runs above cannot see the guard itself.
+  check(/^rngPos\s*= rngHi > rngLo \? /m.test(RAW), 'the position is computed only when the high is above the low, so nothing is divided by zero');
+}
+
 // ============================================================================
 // 4. HOW MANY DAYS MAKE A 28-DAY COMPARISON
 async function slotChecks() {
@@ -449,7 +528,7 @@ async function syncChecks() {
   const i = rows.length - 1, iso = (t) => (Number.isFinite(t) ? new Date(t).toISOString().slice(0, 16) : 'none');
   // Spot is missing the bar the last chart bar's context comes from.
   const spotRows = without(rows, i - 1), sp = mapOf(spotRows);
-  const s = await scene({ chart: rows, spot: spotRows, source: asMode(SRC, 'Detailed') });
+  const s = await scene({ chart: rows, spot: spotRows, source: asMode(SRC, 'Market detail') });
   note(`last bar: reference bar ${iso(s.v('x_rT')[i])} · spot bar ${iso(s.v('x_spotT')[i])} · spot status ${s.d.stat.spot[i]}`);
   check(s.d.stat.ref[i] === 4 && s.d.stat.spot[i] === 3, 'reference is FRESH and spot is 1 BAR OLD — both individually usable');
   check(Number.isNaN(s.v('t_premium')[i]), `PREMIUM is not computed from a perp bar and an older spot bar (got ${s.v('t_premium')[i]})`);
@@ -462,11 +541,11 @@ async function syncChecks() {
 
   // Open interest is missing that bar instead.
   const oiRows = without(rows, i - 1), om = mapOf(oiRows);
-  const o = await scene({ chart: rows, oi: oiRows, source: asMode(SRC, 'Detailed') });
+  const o = await scene({ chart: rows, oi: oiRows, source: asMode(SRC, 'Market detail') });
   check(o.d.stat.oi[i] === 3 && Number.isNaN(o.v('t_oiChg24')[i]) && Number.isNaN(o.v('t_oiChg4')[i]),
     'an OI bar older than the price bar produces no OI change');
   check(/TIME MISMATCH/.test(row(o.ctx, 'OI 4H *')) && !/NORMAL/.test(row(o.ctx, 'OI 4H *')), `the OI row says TIME MISMATCH, not NORMAL (${row(o.ctx, 'OI 4H *')})`);
-  check(readTable(o.ctx).some((l) => /INSUFFICIENT DATA/.test(l)), 'market mechanics (price against OI) reads INSUFFICIENT DATA');
+  check(/\| [+-]\d[^|]*% \| NO OI: TIME MISMATCH$/.test(row(o.ctx, 'PRICE 24H')), `PRICE 24H keeps its number and says that open interest is what is missing (${row(o.ctx, 'PRICE 24H')})`);
   [n, bad, first] = against(o, 't_oiChg24', (T) => O.oiChg(all, om, T, DAY), { needs: ['ref', 'oi'] });
   check(n > 1300 && bad === 0 && fin(o.v('t_oiChg24')).length > 1300, `on every bar, OI 24H uses two OI observations stamped with their own reference bars (${n} bars, ${bad} wrong)`);
   if (first) note(first);
@@ -481,7 +560,7 @@ async function normChecks() {
 
   // No variation: spot trades exactly at the perp price, so the premium is 0.
   const rows = mk(300).map((r) => ({ ...r, spotOpen: r.open, spotHigh: r.high, spotLow: r.low, spotClose: r.close }));
-  const flat = await scene({ chart: rows, source: asMode(SRC, 'Detailed') });
+  const flat = await scene({ chart: rows, source: asMode(SRC, 'Market detail') });
   const z = flat.v('t_premZ').at(-1), p = flat.v('t_premP').at(-1);
   check(flat.v('t_premium').at(-1) === 0 && flat.v('x_premN').at(-1) === 180, 'a premium of exactly zero on 180 samples: the raw value is present');
   check(Number.isNaN(z) && Number.isNaN(p), `with zero standard deviation there is no z and no percentile (z ${z}, percentile ${p})`);
@@ -489,14 +568,14 @@ async function normChecks() {
   check(flat.d.lvl.pm.every((v) => v === 0), 'no intensity level is ever engaged by a flat window');
 
   // Too few samples. 40 bars is under the floor of 45.
-  const few = await scene({ chart: mk(40), source: asMode(SRC, 'Detailed') });
+  const few = await scene({ chart: mk(40), source: asMode(SRC, 'Market detail') });
   check(Number.isFinite(few.v('t_premium').at(-1)) && Number.isNaN(few.v('t_premZ').at(-1)), 'with 39 samples the premium has a raw value and no z');
   for (const name of ['PREMIUM *', 'OI 24H', 'OI 4H *']) {
     check(/INSUFFICIENT SAMPLE/.test(row(few.ctx, name)) && !/NORMAL/.test(row(few.ctx, name)), `${name} says INSUFFICIENT SAMPLE, not NORMAL (${row(few.ctx, name)})`);
   }
   const fewDec = await scene({ chart: mk(40) });
   check(/Not enough history/.test(row(fewDec.ctx, 'POSITIONING')), `Decision: POSITIONING says Not enough history (${row(fewDec.ctx, 'POSITIONING')})`);
-  check(/Not enough history/.test(row(fewDec.ctx, 'VOLATILITY')), `Decision: VOLATILITY says Not enough history (${row(fewDec.ctx, 'VOLATILITY')})`);
+  check(/Cannot compute/.test(row(fewDec.ctx, 'VOLATILITY')), `Decision: VOLATILITY says Cannot compute (${row(fewDec.ctx, 'VOLATILITY')})`);
   check(/Not enough history/.test(row(fewDec.ctx, 'MARKET')), `Decision: MARKET does not print a trend without a 200-day mean (${row(fewDec.ctx, 'MARKET')})`);
 
   // The floor itself: z appears with the 45th sample and not before.
@@ -513,7 +592,7 @@ async function injectionChecks() {
 
   const rows = mk(1320), all = mapOf(rows);
   const last = rows.length - 1;
-  const D = (src) => asMode(src, 'Detailed');
+  const D = (src) => asMode(src, 'Market detail');
 
   // --- a repeated bar: the same timestamp delivered twice ---
   const dupRows = [...rows.slice(0, 1251), { ...rows[1250] }, ...rows.slice(1251)];
@@ -558,6 +637,7 @@ async function injectionChecks() {
   check(/STALE/.test(row(stRef.ctx, 'OI 24H')) && /STALE/.test(row(stRef.ctx, 'TREND')) && /DATA ISSUE/.test(head(stRef.ctx)), `stale reference: rows say STALE (${row(stRef.ctx, 'OI 24H')})`);
   check(['t_oiZ4', 't_oiZ24', 't_oiZ24s', 't_oiP4', 't_oiP24'].every((f) => Number.isNaN(stRef.v(f)[last]) && Number.isFinite(stRef.v(f)[last - 3])) && !/\dp|σ/.test(row(stRef.ctx, 'OI 24H')),
     `stale reference: the OI rows print no rank and no σ left over from the last good bar (${row(stRef.ctx, 'OI 24H')})`);
+  check(/\| STALE$/.test(row(stRef.ctx, 'PRICE 24H')), `stale reference: PRICE 24H gives the price's own reason, not open interest's (${row(stRef.ctx, 'PRICE 24H')})`);
   check(/No data/.test(row((await scene({ chart: rows, ref: without(rows, last - 2, last - 1) })).ctx, 'POSITIONING')), 'stale reference: Decision POSITIONING says No data');
 
   // --- wrong unit: USD-notional open interest ---
@@ -565,6 +645,7 @@ async function injectionChecks() {
     const u = await scene({ chart: rows.slice(-300), source: D(SRC), ...opts });
     check(fin(u.v('t_oiChg24')).length === 0 && u.d.stat.oi.at(-1) === 0, `wrong unit ${why}: no OI reading on any bar`);
     check(/UNIT MISMATCH/.test(row(u.ctx, 'OI 4H *')) && /UNIT MISMATCH/.test(row(u.ctx, 'Open interest')), `wrong unit ${why}: the rows say UNIT MISMATCH (${row(u.ctx, 'OI 4H *')})`);
+    check(/\| [+-]\d[^|]*% \| NO OI: UNIT MISMATCH$/.test(row(u.ctx, 'PRICE 24H')), `wrong unit ${why}: PRICE 24H says it is open interest that is rejected (${row(u.ctx, 'PRICE 24H')})`);
   }
 
   // --- zero values ---
@@ -586,9 +667,9 @@ async function injectionChecks() {
   // --- a missing reference bar, read off the panel ---
   const miss = await scene({ chart: rows, ref: without(rows, last - 1), source: D(SRC) });
   check(miss.d.stat.ref[last] === 3 && /1 BAR OLD/.test(row(miss.ctx, 'Reference')), `missing bar: Reference reads 1 BAR OLD (${row(miss.ctx, 'Reference')})`);
-  check(/DATA DELAYED/.test(head(miss.ctx)) && /closed 4h 0m ago/.test(head(miss.ctx)), `missing bar: the header gives the true age of the bar held (${head(miss.ctx)})`);
+  check(/DATA DELAYED/.test(head(miss.ctx)) && head(miss.ctx).includes(stamp(rows[last - 1].t)), `missing bar: the header gives the close time of the bar actually held (${head(miss.ctx)})`);
   const ok = await scene({ chart: rows, source: D(SRC) });
-  check(/DATA OK/.test(head(ok.ctx)) && /closed at this bar's open/.test(head(ok.ctx)), `...and with nothing wrong it reads DATA OK (${head(ok.ctx)})`);
+  check(/DATA OK/.test(head(ok.ctx)) && head(ok.ctx).includes(stamp(rows[last].t)), `...and with nothing wrong it reads DATA OK (${head(ok.ctx)})`);
 }
 
 // ============================================================================
@@ -598,7 +679,7 @@ function sourceChecks() {
 
   const code = RAW.split('\n').filter((l) => !l.trimStart().startsWith('//')).join('\n');
   const reqs = code.match(/request\.security\(.*?calc_bars_count = \w+\)/gs) ?? [];
-  check(reqs.length === 6, `${reqs.length} request.security() calls (13 before this change)`);
+  check(reqs.length === 7, `${reqs.length} request.security() calls: six, and one for the 30-day range`);
   const open = reqs.filter((r) => !/lookahead = barmerge\.lookahead_on/.test(r));
   check(open.length === 0, `every request uses lookahead_on (${open.length} do not)`);
   // Inside each request, every returned expression is offset by [1] — except
@@ -620,6 +701,9 @@ async function trendChecks() {
   // suite's default window (the last 1,500 bars) starts too late to see.
   const sc = await scene({ chart: GEN });
   const score = sc.v('t_trendScore'), trSt = sc.v('t_trSt'), mom = sc.v('t_mom12w');
+  const wantVol = O.vol(GEN, 2190), [nV, badV, firstV] = against(sc, 't_volPct', (T) => wantVol.get(T), { tol: 1e-6 });
+  check(badV === 0 && fin(sc.v('t_volPct')).length > 100, `at its shipped 365 days, the volatility percentile is the oracle's on every bar (${nV} bars, ${badV} wrong)`);
+  if (firstV) note(firstV);
   const refC = sc.v('t_refClose'), sma = sc.v('x_dSma200'), rT = sc.v('x_rT');
   const ref = mapOf(GEN);
   const seen = [...new Set(fin(score).map(Math.round))].sort((x, y) => x - y);
@@ -656,7 +740,7 @@ async function trendChecks() {
 // gap, and a state that did change is announced once, when a reading says so.
 //
 // One alert() call per bar carries every event of that bar, so the runs below use
-// the alert exactly as shipped. Group 16 tests the message itself.
+// the alert exactly as shipped. Group 15 tests the message itself.
 //
 // The offline runtime prints "#.##" with every decimal place.
 const pctS = (x) => `${x >= 0 ? '+' : ''}${(x * 100).toFixed(2)}%`;
@@ -682,12 +766,12 @@ async function panelAt(args, i) {
   const t = args.chart[i].t, cut = { ...args };
   for (const k of ['chart', 'ref', 'spot', 'oi']) if (args[k]) cut[k] = args[k].filter((r) => r.t <= t);
   const lines = readTable((await scene(cut)).ctx);
-  const k = lines.findIndex((l) => l.startsWith('WHAT CHANGED'));
+  const changed = lines.find((l) => l.startsWith('WHAT CHANGED · '))?.slice('WHAT CHANGED · '.length) ?? '';
   return {
-    lines, head: lines[1] ?? '', changed: k < 0 ? '' : lines[k + 1],
+    lines, head: titleOf(lines), changed,
     row: (name) => lines.find((l) => l.startsWith(name + ' |')) ?? '(row absent)',
-    // The WHAT CHANGED lines about one measure, without their NEW / CHANGED heading.
-    about: (word) => (k < 0 ? '' : lines[k + 1].split('\n').filter((l) => l.startsWith('  ' + word)).join('\n')),
+    // What WHAT CHANGED says about one measure.
+    about: (word) => changed.split(' · ').filter((l) => l.startsWith(word)).join(' · '),
   };
 }
 
@@ -717,7 +801,7 @@ const settled = (xs, on, off) => { const x = xs.findLast((v) => on(v) || off(v))
 // Two intensities, each with its own pair: [enter, exit, extreme enter, extreme exit].
 const level = (as, [e1, x1, e2, x2]) => (settled(as, (a) => a >= e2, (a) => a < x2) ? 2 : settled(as, (a) => a >= e1, (a) => a < x1) ? 1 : 0);
 // Frozen in main.pine; restated here, not read from it.
-const OI_LADDER = [1.0, 0.6, 2.0, 1.25], ETF_LADDER = OI_LADDER, FUND_LADDER = [1.5, 1.0, 2.5, 1.75], LIQ_LADDER = FUND_LADDER;
+const OI_LADDER = [1.0, 0.6, 2.0, 1.25];
 
 // reads[k] is { z, raw, p } for tick k, or null when it has no reading.
 // kind: 0 nothing, 1 new, 2 back to normal, 3 changed — against the last reading.
@@ -756,8 +840,8 @@ const oi24Alerts = (reg) => reg.flatMap((t) => [
   ...(t.kind !== 0 && t.lvl !== 0 ? [`${t.i}: OI 24H ${oiWord(t.lvl, t.dir)} ${pRank(t.p)} (${pctS(t.raw)})`] : []),
   ...(t.kind === 2 ? [`${t.i}: OI 24H returned to normal`] : []),
 ]);
-const oi24Changed = (t) => (t.kind === 1 ? `NEW:\n  OI 24H entered ${oiWord(t.lvl, t.dir)}\n` : t.kind === 2 ? 'NORMALIZED:\n  OI 24H returned to normal\n'
-  : t.kind === 3 ? `CHANGED:\n  OI 24H ${oiWord(t.pLvl, t.pDir)} → ${oiWord(t.lvl, t.dir)}\n` : '');
+const oi24Changed = (t) => (t.kind === 1 ? `OI 24H entered ${oiWord(t.lvl, t.dir)}` : t.kind === 2 ? 'OI 24H returned to normal'
+  : t.kind === 3 ? `OI 24H ${oiWord(t.pLvl, t.pDir)} → ${oiWord(t.lvl, t.dir)}` : '');
 // OI 4H is an impulse: sent when a bar spikes and the last bar that had a
 // reading did not.
 function oi4Alerts(ticks, ref, seen) {
@@ -798,8 +882,8 @@ function trendRegime(sc, refRows, len = 200) {
   });
 }
 const trendAlerts = (reg) => reg.filter((t) => t.kind !== 0).map((t) => `${t.i}: Slow trend → ${trendWord(t.st)} (${sgn2(t.x)} ATR)`);
-const trendChanged = (t) => (t.kind === 1 ? `  Trend entered ${trendWord(t.st)}` : t.kind === 2 ? '  Trend returned to near the 200D'
-  : t.kind === 3 ? `  Trend ${trendWord(t.prev)} → ${trendWord(t.st)}` : '');
+const trendChanged = (t) => (t.kind === 1 ? `Trend entered ${trendWord(t.st)}` : t.kind === 2 ? 'Trend returned to near the 200D'
+  : t.kind === 3 ? `Trend ${trendWord(t.prev)} → ${trendWord(t.st)}` : '');
 
 // ============================================================================
 // 10. OPEN INTEREST EVENTS ACROSS A MISSING OR STALE FEED
@@ -811,7 +895,7 @@ async function oiEventChecks() {
   const rows = mk(420).map((r, i) => ({ ...r, oi: r.oi * 1.015 ** Math.max(0, Math.min(i - 299, 20)) }));
   const ref = mapOf(rows), G = 308;
   const study = async (oiRows) => {
-    const args = { chart: rows, oi: oiRows, source: asMode(SRC, 'Detailed'), alertMode: 'historical' };
+    const args = { chart: rows, oi: oiRows, source: asMode(SRC, 'Market detail'), alertMode: 'historical' };
     const sc = await scene(args);
     const ticks = ticksOf(sc), seen = oiSeen(sc, oiRows);
     const reg = regime(ticks, oi24Reads(ticks, ref, seen), OI_LADDER);
@@ -834,8 +918,10 @@ async function oiEventChecks() {
   check(ok.got24.includes(`${left.i}: OI 24H returned to normal`), 'a genuine return to normal, on a bar that has a reading, is announced');
   let p = await panelAt(ok.args, entered.i);
   check(p.changed === oi24Changed(entered) && p.changed !== '', `WHAT CHANGED on the bar it turns extreme: ${JSON.stringify(p.changed)}`);
+  const unusual = (q) => /^UNUSUAL NOW.*OI 24H/.test(q.lines.find((l) => l.startsWith('UNUSUAL NOW')) ?? '');
+  check(unusual(p), '...and it is listed as unusual there');
   p = await panelAt(ok.args, left.i);
-  check(p.changed === 'NORMALIZED:\n  OI 24H returned to normal\n', `WHAT CHANGED on the bar it genuinely ends: ${JSON.stringify(p.changed)}`);
+  check(p.changed === 'OI 24H returned to normal', `WHAT CHANGED on the bar it genuinely ends: ${JSON.stringify(p.changed)}`);
 
   // --- one OI bar missing, inside the extreme expansion ---
   const miss = await study(without(rows, G));
@@ -854,7 +940,7 @@ async function oiEventChecks() {
   const chg24 = O.oiChg(ref, oiSeen(miss.sc, without(rows, G)), reset.T, DAY);
   check(reset.i > G && Math.abs(rawZ[reset.i]) >= 2 && p.row('OI 24H').includes(pctS(chg24)) && /INSUFFICIENT SAMPLE/.test(p.row('OI 24H')) && !/NORMAL/.test(p.row('OI 24H')),
     `first bar back (bar ${reset.i}, z ${rawZ[reset.i]?.toFixed(2)}): the row shows the change and INSUFFICIENT SAMPLE, never NORMAL (${p.row('OI 24H')})`);
-  check(miss.sc.d.lvl.oi24[reset.i] === 0 && !p.lines.some((l) => l.startsWith('OI 24H ') && !l.startsWith('OI 24H |')), '...and it is not listed as a current anomaly without a state');
+  check(miss.sc.d.lvl.oi24[reset.i] === 0 && !unusual(p), '...and it is not listed as unusual without a state');
   listCheck(miss.got4, miss.want4, 'one OI bar missing: an OI 4H spike that spans the gap is not announced a second time');
 
   // --- the OI feed absent for four bars, then one bar stale ---
@@ -886,7 +972,7 @@ async function trendEventChecks() {
   // return of the ATR with a live daily mean is tested with whole days below,
   // and on a live chart.
   const whole = mk(1500), g = 1300, rows = outage(whole, g);
-  const args = { chart: rows, source: asMode(SRC, 'Detailed'), alertMode: 'historical' };
+  const args = { chart: rows, source: asMode(SRC, 'Market detail'), alertMode: 'historical' };
   const sc = await scene(args), reg = trendRegime(sc, rows);
   const at = (i) => reg.find((t) => t.i === i) ?? {};
   const noAtr = sc.v('t_atr14').slice(g + 1, g + 5).every(Number.isNaN) && sc.d.stat.daily.slice(g + 1, g + 5).every((v) => v === 4);
@@ -901,7 +987,7 @@ async function trendEventChecks() {
   // A 12-day mean and a whole UTC day missing, so daily bars stay in step and the
   // reading comes back twelve days later. Before the gap the price climbs away
   // from its mean. After it, it either keeps climbing or falls away below.
-  const src12 = asMode(setConst(SRC, 'D_MA_LEN', 12), 'Detailed');
+  const src12 = asMode(setConst(SRC, 'D_MA_LEN', 12), 'Market detail');
   const g2 = 246, gone = Array.from({ length: 6 }, (_, k) => g2 + k);
   const scale = (r, k) => ({ ...r, open: r.open * k, high: r.high * k, low: r.low * k, close: r.close * k, spotOpen: r.spotOpen * k, spotHigh: r.spotHigh * k, spotLow: r.spotLow * k, spotClose: r.spotClose * k });
   const drift = (after) => outage(mk(420).map((r, i) => scale(r, i < 150 ? 1 : i <= g2 ? 1.004 ** (i - 150) : 1.004 ** (g2 - 150) * after ** (i - g2))), ...gone);
@@ -920,8 +1006,7 @@ async function trendEventChecks() {
   check(p.about('Trend') === '', `WHAT CHANGED has no trend line on the first bar without a reading (${JSON.stringify(p.about('Trend'))})`);
   p = await panelAt(up.a, up.back.i ?? 0);
   check(p.about('Trend') === '' && /ABOVE 200D/.test(p.row('TREND')), `...nor on the bar it returns (${JSON.stringify(p.about('Trend'))}; ${p.row('TREND')})`);
-  p = await panelAt({ ...up.a, source: setConst(SRC, 'D_MA_LEN', 12) }, up.back.i ?? 0);
-  check(!p.lines.some((l) => /Trend state changed/.test(l)), 'Decision: WATCH does not report a trend change there either');
+  check(!p.lines.some((l) => /Trend state changed/.test(l)), 'WATCH does not report a trend change there either');
 
   // The trend really does change sides while there is no reading: said once, on
   // the first bar that can measure it.
@@ -930,7 +1015,7 @@ async function trendEventChecks() {
   check(dn.last.st === 1 && dn.back.st === -1 && same(span(dn.got, g2 - 1, dn.back.i), [`${dn.back.i}: Slow trend → below 200d (${sgn2(dn.back.x ?? NaN)} ATR)`]),
     `...one alert, on the bar the reading returns (${span(dn.got, g2 - 1, dn.back.i ?? 0).join(' | ') || 'nothing'})`);
   p = await panelAt(dn.a, dn.back.i ?? 0);
-  check(p.about('Trend') === '  Trend above 200d → below 200d' && p.about('Trend') === trendChanged(dn.back), `...and WHAT CHANGED states it once (${JSON.stringify(p.about('Trend'))})`);
+  check(p.about('Trend') === 'Trend above 200d → below 200d' && p.about('Trend') === trendChanged(dn.back), `...and WHAT CHANGED states it once (${JSON.stringify(p.about('Trend'))})`);
 }
 
 // ============================================================================
@@ -939,7 +1024,7 @@ async function priceChecks() {
   section('CONTEXT 12 — a reference price of zero or below is averaged into nothing');
 
   // 12-day mean and 9-day momentum, so both daily windows fill in 420 bars.
-  const src = asMode(setConst(setConst(SRC, 'D_MA_LEN', 12), 'D_MOM_DAYS', 9), 'Detailed');
+  const src = asMode(setConst(setConst(SRC, 'D_MA_LEN', 12), 'D_MOM_DAYS', 9), 'Market detail');
   const rows = mk(420), Z = 300;            // 00:00 bar: not the one that closes a day
   const at = (k) => k + 1;                  // the chart bar that reads 4H bar k
   for (const bad of [0, -250]) {
@@ -991,118 +1076,15 @@ async function priceChecks() {
 }
 
 // ============================================================================
-// 13. EXTERNAL FEEDS THAT GO QUIET OR BLANK
-async function adapterChecks() {
-  section('CONTEXT 13 — external feeds: going quiet or blank is not "returned to normal"');
-
-  const rows = mk(440);
-  // key: the adapter's name in the status and level packs. msg(E): the alert
-  // expected when it turns extreme, built from the script's own rank on that bar.
-  const gapCase = async ({ name, key, source, state, entry, health, back }) => {
-    const args = { chart: rows, source: asMode(source, 'Detailed'), alertMode: 'historical' };
-    const sc = await scene(args);
-    const lvl = sc.d.lvl[key], dir = sc.d.dir[key], st = sc.d.stat[key];
-    const E = lvl.findIndex((v, i) => i > 320 && v === 2);
-    const S = st.findIndex((v, i) => i > E && v < 3), R = st.findIndex((v, i) => i > S && v >= 3);
-    check(E > 320 && S > E && R > S && lvl[S - 1] === 2 && dir[S - 1] === 1 && lvl[R] === 2 && dir[R] === 1,
-      `${name}: extreme on bar ${E}, the feed stops being usable on bar ${S} and returns on bar ${R} in the same state`);
-    const stateMsgs = span(said(sc.ctx, state), E, R), feedMsgs = span(said(sc.ctx, new RegExp(`^${name} adapter`)), S, R);
-    check(same(stateMsgs, [`${E}: ${entry(sc, E, lvl[E - 1])}`]), `${name}: one announcement, when it turns extreme; none when the feed fails or returns (${stateMsgs.join(' | ') || 'nothing'})`);
-    check(same(feedMsgs, health(S, R)), `${name}: the feed's own failure and recovery are still announced (${feedMsgs.join(' | ') || 'nothing'})`);
-    const pS = await panelAt(args, S), pR = await panelAt(args, R);
-    check(pS.about(back) === '' && pR.about(back) === '', `${name}: WHAT CHANGED has no line for it on either bar (${JSON.stringify(pS.about(back))}, ${JSON.stringify(pR.about(back))})`);
-    return { args, sc, lvl, st, R };
-  };
-
-  // Funding jumps and then repeats the same number: LIKELY STALE after 24 hours.
-  let fund = enable(extMaster(SRC), 'funding');
-  fund = wire(fund, 'Aggregated funding rate', 'extFunding = bar_index >= 330 and bar_index < 342 ? 0.001 : bar_index >= 342 and bar_index < 348 ? 0.001 + (bar_index - 341) * 0.00001 : math.sin(bar_index * 0.7) * 0.0001');
-  const f = await gapCase({
-    name: 'Funding', key: 'fd', source: fund, state: /^Funding (?!adapter)/, back: 'Funding',
-    entry: (sc, E) => `Funding extreme long funding ${pRank(sc.v('t_fundP')[E])}`,
-    health: (S, R) => [`${S}: Funding adapter stopped updating (LIKELY STALE)`, `${R}: Funding adapter started updating again`],
-  });
-  // ...and later really does fall back: that is a reading, and it is reported.
-  const N = f.lvl.findIndex((v, i) => i > f.R && v === 0 && f.st[i] >= 3);
-  const pN = await panelAt(f.args, N);
-  check(N > f.R && pN.about('Funding') === '  Funding returned to normal', `Funding: a genuine return to normal on bar ${N} is in WHAT CHANGED (${JSON.stringify(pN.about('Funding'))})`);
-
-  // ETF flow, per-bar increments, blank for three bars in the middle of an inflow.
-  let etf = setInput(enable(extMaster(SRC), 'ETF flow'), 'string', '"Daily value, repeated within the day"', '"Per-bar increment"', 'ETF shape');
-  etf = wire(etf, 'US spot BTC ETF net flow', 'extEtf     = bar_index >= 345 and bar_index < 348 ? na : (bar_index >= 330 and bar_index < 370 ? 5000000.0 : 0.0) + math.sin(bar_index * 0.9) * 100000.0');
-  await gapCase({
-    name: 'ETF', key: 'et', source: etf, state: /^ETF 30-BAR SUM/, back: 'ETF',
-    entry: (sc, E, was) => `ETF 30-BAR SUM ${was === 1 ? 'unusual inflow → ' : ''}extreme inflow ${pRank(sc.v('t_etfP')[E])}`,
-    health: (S, R) => [`${R}: ETF adapter started updating again`],
-  });
-
-  // ETF 5 CAL-DAY: the samples exactly 0, 1, 2, 3 and 4 days back. If one of
-  // those bars does not exist there is no five-day total — a missing day is not
-  // a day of zero flow.
-  let cal = enable(extMaster(SRC), 'ETF flow');
-  cal = wire(cal, 'US spot BTC ETF net flow', 'extEtf     = (math.floor(time / 14400000) % 7 - 3) * 1000000.0');
-  const whole = mk(260), M = 200, calRows = outage(whole, M), have = new Set(calRows.map((r) => r.t));
-  const flow = (T) => ((T / H4) % 7 - 3) * 1e6;
-  const sum5 = (T) => ([0, 1, 2, 3, 4].every((k) => have.has(T - k * DAY)) ? [0, 1, 2, 3, 4].reduce((s, k) => s + flow(T - k * DAY), 0) : NaN);
-  const cArgs = { chart: calRows, source: asMode(cal, 'Detailed') };
-  const c = await scene(cArgs), e5 = c.v('t_etf5d'), tick = (m) => ticksOf(c).find((t) => t.T === whole[m].t)?.i ?? -1;
-  const [n, wrong, first] = against(c, 't_etf5d', sum5, { needs: ['ref', 'et'] });
-  check(n > 150 && wrong === 0 && fin(e5).length > 150, `ETF 5 CAL-DAY is the sum of the five daily samples by timestamp, or absent (${n} bars, ${wrong} wrong)`);
-  if (first) note(first);
-  const holes = [1, 2, 3, 4].map((k) => e5[tick(M + 6 * k)]);
-  check(holes.every(Number.isNaN) && Number.isFinite(e5[tick(M + 30)]) && Number.isFinite(e5[tick(M + 7)]),
-    `with one day's sample missing there is no total on the four bars that need it, and no zero in its place (${holes.join(', ')})`);
-  const pc = await panelAt(cArgs, tick(M + 12));
-  check(/INSUFFICIENT SAMPLE/.test(pc.row('ETF 5 CAL-DAY')) && !/NORMAL/.test(pc.row('ETF 5 CAL-DAY')), `...and the row says INSUFFICIENT SAMPLE (${pc.row('ETF 5 CAL-DAY')})`);
-}
-
-// ============================================================================
-// 14. COMING BACK BETWEEN THE TWO THRESHOLDS
+// 13. COMING BACK BETWEEN THE TWO THRESHOLDS
 //
 // Between exit and entry a reading settles nothing, so the first one after a gap
-// means whatever the last state before the gap was. Every measure that has two
-// thresholds is taken through the same cases: back between them, back changed,
-// and missing from the first bar loaded.
-//
-// A hand-written adapter: [from, to, value or null for blank, true to repeat one
-// number exactly], over a small wave. The same table makes the Pine source and
-// the oracle's numbers.
-const shape = (table, wave, base = 0, scale = 1) => ({
-  pine: table.reduceRight((rest, [a, b, v, still]) => `bar_index >= ${a} and bar_index < ${b} ? ${v === null ? 'na' : `(${v} + ${still ? '0.0' : `(${wave.pine}) * 0.02`}) * ${scale} + ${base}`} : ${rest}`, `(${wave.pine}) * ${scale} + ${base}`),
-  at: (j) => { const seg = table.find(([a, b]) => j >= a && j < b); return j < 0 || seg?.[2] === null ? NaN : (seg ? seg[2] + (seg[3] ? 0 : wave.at(j) * 0.02) : wave.at(j)) * scale + base; },
-});
-const WAVE = { pine: 'math.sin(bar_index * 0.7) * 0.6', at: (j) => Math.sin(j * 0.7) * 0.6 };
-const wireAll = ({ fund, liq, etf }, etfShape) => {
-  let x = extMaster(SRC);
-  for (const l of ['funding', 'ETF flow', 'long-liquidation', 'short-liquidation']) x = enable(x, l);
-  if (etfShape) x = setInput(x, 'string', '"Daily value, repeated within the day"', `"${etfShape}"`, 'ETF shape');
-  x = wire(x, 'Aggregated funding rate', `extFunding = ${fund.pine}`);
-  x = wire(x, 'US spot BTC ETF net flow', `extEtf     = ${etf.pine}`);
-  x = wire(x, 'Long liquidations', `extLiqL    = ${liq.pine}`);
-  return wire(x, 'Short liquidations', `extLiqS    = (${liq.pine}) * 2.0`);
-};
-// Readings of an adapter by bar time: ranked over 30 days, present while its feed
-// is usable. `of(j)` is the measured value on 4H bar j.
-const adapterReads = (sc, key, of) => ticksOf(sc).map(({ i, T }) => {
-  const f = (t) => (t < sc.bars[0].t ? NaN : of((t - sc.bars[0].t) / H4)), { z, p } = O.norm(f, T);
-  return sc.d.stat[key][i] >= 3 && Number.isFinite(z) ? { z, raw: f(T), p } : null;
-});
-const fundWords = (lvl, dir) => (lvl === 0 ? 'normal' : `${lvl === 2 ? 'extreme' : 'elevated'} ${dir > 0 ? 'long' : 'short'} funding`);
-const etfWords = (lvl, dir) => (lvl === 0 ? 'normal' : `${lvl === 2 ? 'extreme' : 'unusual'} ${dir > 0 ? 'inflow' : 'outflow'}`);
-const fundAlerts = (reg) => reg.filter((t) => t.kind !== 0 && t.lvl !== 0).map((t) => `${t.i}: Funding ${fundWords(t.lvl, t.dir)} ${pRank(t.p)}`);
-const etfAlerts = (reg, lbl) => reg.filter((t) => t.kind !== 0 && t.lvl !== 0).map((t) => `${t.i}: ${lbl} ${t.kind === 3 ? `${etfWords(t.pLvl, t.pDir)} → ` : ''}${etfWords(t.lvl, t.dir)} ${pRank(t.p)}`);
-// Liquidations have one tail. A quiet market is a reading of "no spike", however
-// far below its average it is, and a spike is said once until a reading ends it.
-const spikes = (ticks, reads) => regime(ticks, reads.map((r) => r && { ...r, z: Math.max(r.z, 0), raw: 1 }), LIQ_LADDER);
-const spikeAlerts = (reg, side) => reg.filter((t) => t.kind === 1).map((t) => `${t.i}: ${side} liquidation spike ${pRank(t.p)}`);
-
+// means whatever the last state before the gap was. Open interest is taken through
+// the cases here: back between them, back changed, and missing from the first bar
+// loaded.
 async function bandChecks() {
-  section('CONTEXT 14 — after a gap, a reading between exit and entry keeps the state it had');
+  section('CONTEXT 13 — after a gap, a reading between exit and entry keeps the state it had');
 
-  const stateIs = (sc, reg, key, msg) => {
-    const bad = reg.filter((t) => sc.d.lvl[key][t.i] !== (t.read ? t.lvl : 0)).map((t) => t.i);
-    check(bad.length === 0 && reg.some((t) => t.read && t.lvl > 0), `${msg}: the level shown is the contract's on every bar with a reading, and none without (${reg.length} bars, wrong on: ${bad.join(', ') || 'none'})`);
-  };
   // What the case is about, on the bar the reading comes back: its size, the state
   // before the gap, and the state and event the contract gives it.
   const back = (reg, from, [lo, hi], before, after, msg) => {
@@ -1112,77 +1094,8 @@ async function bandChecks() {
     return b;
   };
 
-  // --- funding, ETF flow and both liquidation feeds ---
-  const table = [
-    [200, 206, 0.95], [206, 210, null], [210, 212, 0.6], [212, 215, 1.0],       // elevated, blank, back at 1.0-1.5, over 1.5 again
-    [260, 268, 6], [268, 272, null], [272, 274, 3.2], [274, 276, 5],            // extreme, blank, back at 1.75-2.5, over 2.5 again
-    [330, 336, 3.4], [336, 341, null],                                          // engaged, blank, back to nothing
-    [380, 385, null], [385, 391, 5],                                            // nothing, blank, back engaged
-    [440, 444, 3.2], [444, 453, 3.4, true], [453, 455, 2.45], [455, 458, 3.6],        // engaged, then the same number until LIKELY STALE, back at 1.0-1.5
-    [500, 504, 4.2], [504, 508, null], [508, 509, -2.6], [509, 510, 2.75],      // engaged, blank, back below average, then 1.0-1.5
-  ];
-  const fund = shape(table, WAVE, 0, 0.0001), liq = shape(table, WAVE, 10);
-  const slow = { pine: 'math.sin(bar_index * 0.9) * 0.3', at: (j) => Math.sin(j * 0.9) * 0.3 };
-  const etf = shape([[320, 340, 3], [352, 360, null], [440, 452, 9], [452, 476, null], [572, 574, 14], [574, 578, null], [578, 590, 30], [602, 610, null]], slow, 0, 1e6);
-  const sum30 = (j) => Array.from({ length: 30 }, (_, k) => etf.at(j - k)).reduce((s, v) => s + (Number.isFinite(v) ? v : 0), 0);
-  const rows = mk(660), ref = mapOf(rows);
-  const args = { chart: rows, source: asMode(wireAll({ fund, liq, etf }, 'Per-bar increment'), 'Detailed'), alertMode: 'historical' };
-  const sc = await scene(args), ticks = ticksOf(sc);
-  const fd = regime(ticks, adapterReads(sc, 'fd', fund.at), FUND_LADDER), et = regime(ticks, adapterReads(sc, 'et', sum30), ETF_LADDER);
-  const lL = spikes(ticks, adapterReads(sc, 'lL', liq.at)), lS = spikes(ticks, adapterReads(sc, 'lS', liq.at));
-
-  back(fd, 207, [1.0, 1.5], 1, 1, 'funding, elevated and back between exit and entry');
-  back(fd, 269, [1.75, 2.5], 2, 2, 'funding, extreme and back between extreme exit and extreme entry');
-  back(fd, 337, [0, 1.0], 1, 0, 'funding, really over during the gap');
-  back(fd, 381, [2.5, 9], 0, 2, 'funding, really begun during the gap');
-  const stale = back(fd, 453, [1.0, 1.5], 1, 1, 'funding, LIKELY STALE and back between exit and entry');
-  check(sc.d.stat.fd[stale.i - 1] === 2, 'funding: that gap is the feed repeating itself, not a blank');
-  listCheck(said(sc.ctx, /^Funding (?!adapter)/), fundAlerts(fd), 'funding: the alerts are exactly the contract\'s, text and bar');
-  stateIs(sc, fd, 'fd', 'funding');
-
-  back(et, 354, [0.6, 1.0], 2, 1, 'ETF, extreme and back between exit and entry');
-  back(et, 454, [0, 0.6], 2, 0, 'ETF, really over during the gap');
-  back(et, 575, [1.0, 9], 0, 1, 'ETF, really begun during the gap');
-  back(et, 604, [1.25, 2.0], 2, 2, 'ETF, extreme and back between extreme exit and extreme entry');
-  listCheck(said(sc.ctx, /^ETF 30-BAR SUM/), etfAlerts(et, 'ETF 30-BAR SUM'), 'ETF: the alerts are exactly the contract\'s, text and bar');
-  stateIs(sc, et, 'et', 'ETF');
-
-  for (const [reg, key, side] of [[lL, 'lqL', 'Long'], [lS, 'lqS', 'Short']]) {
-    back(reg, 207, [1.0, 1.5], 1, 1, `${side} liquidations, a spike and back between exit and entry`);
-    back(reg, 337, [0, 1.0], 1, 0, `${side} liquidations, really over during the gap`);
-    const quiet = back(reg, 505, [0, 0.01], 1, 0, `${side} liquidations, back below average`);
-    check(reg.find((t) => t.i === quiet.i + 1)?.z > 1.0 && reg.find((t) => t.i === quiet.i + 1)?.z < 1.5, `${side} liquidations: the bar after that is between exit and entry, and is not a spike`);
-    listCheck(said(sc.ctx, new RegExp(`^${side} liquidation spike`)), spikeAlerts(reg, side), `${side} liquidations: one alert per spike, exactly the contract's`);
-    stateIs(sc, reg, key, `${side} liquidations`);
-  }
-
   // WHAT CHANGED, on every bar: there is a line exactly when a regime changed.
-  const oi = regime(ticks, oi24Reads(ticks, ref, oiSeen(sc, rows)), OI_LADDER);
   const changedBad = (s, regs) => s.b('changed').map((v, i) => [i, v]).filter(([i, v]) => v !== (regs.some((g) => (g.find((t) => t.i === i)?.kind ?? 0) !== 0) ? 1 : 0)).map(([i]) => i);
-  let wrong = changedBad(sc, [fd, et, oi]);
-  check(wrong.length === 0, `WHAT CHANGED has something to say on exactly the bars where funding, ETF or OI changed state (${rows.length} bars, wrong on: ${wrong.join(', ') || 'none'})`);
-  for (const [i, word, want] of [[211, 'Funding', ''], [stale.i, 'Funding', ''], [342, 'Funding', '  Funding returned to normal'], [611, 'ETF', '']]) {
-    const p = await panelAt(args, i);
-    check(p.about(word) === want, `WHAT CHANGED about ${word} on bar ${i}: ${JSON.stringify(want)} (${JSON.stringify(p.about(word))})`);
-  }
-
-  // --- the same four, missing from the first bar loaded ---
-  const lead = shape([[0, 20, null], [64, 66, 0.55], [66, 69, 2.3]], WAVE), late = shape([[0, 20, null], [64, 66, 0.55], [66, 69, 2.3]], WAVE, 10);
-  const calWave = { pine: 'math.sin(bar_index * 0.7) * 0.6 + (bar_index >= 88 and bar_index < 90 ? 0.42 : bar_index >= 90 and bar_index < 94 ? 4.0 : 0.0)', at: (j) => Math.sin(j * 0.7) * 0.6 + (j >= 88 && j < 90 ? 0.42 : j >= 90 && j < 94 ? 4 : 0) };
-  const cal = shape([[0, 20, null]], calWave), sum5 = (j) => [0, 1, 2, 3, 4].reduce((s, k) => s + cal.at(j - 6 * k), 0);
-  const ld = await scene({ chart: mk(130), source: wireAll({ fund: lead, liq: late, etf: cal }), alertMode: 'historical' }), lt = ticksOf(ld);
-  for (const [name, reg, re, want, lo, hi] of [
-    ['funding', regime(lt, adapterReads(ld, 'fd', lead.at), FUND_LADDER), /^Funding (?!adapter)/, fundAlerts, 1.0, 1.5],
-    ['ETF', regime(lt, adapterReads(ld, 'et', sum5), ETF_LADDER), /^ETF 5 CAL-DAY/, (g) => etfAlerts(g, 'ETF 5 CAL-DAY'), 0.6, 1.0],
-    ['long liquidations', spikes(lt, adapterReads(ld, 'lL', late.at)), /^Long liquidation spike/, (g) => spikeAlerts(g, 'Long'), 1.0, 1.5],
-    ['short liquidations', spikes(lt, adapterReads(ld, 'lS', late.at)), /^Short liquidation spike/, (g) => spikeAlerts(g, 'Short'), 1.0, 1.5],
-  ]) {
-    const f0 = reg.find((t) => t.read) ?? {}, on = reg.find((t) => t.lvl > 0) ?? {};
-    check(f0.i > 45 && Math.abs(f0.z) >= lo && Math.abs(f0.z) < hi && f0.lvl === 0 && on.i > f0.i, `${name}, missing at load: the first reading (bar ${f0.i}, z ${f0.z?.toFixed(2)}) is between exit and entry and starts from nothing; it engages on bar ${on.i}`);
-    listCheck(said(ld.ctx, re), want(reg), `${name}, missing at load: nothing is announced until an entry is reached, then once`);
-  }
-
-  // --- open interest ---
   const oiCase = async (oiRows, chart = mk(700)) => {
     const s = await scene({ chart, oi: oiRows, source: SRC, alertMode: 'historical' }), t = ticksOf(s);
     return { s, reg: regime(t, oi24Reads(t, mapOf(chart), oiSeen(s, oiRows)), OI_LADDER), got: said(s.ctx, /^OI 24H/) };
@@ -1197,7 +1110,7 @@ async function bandChecks() {
     // the exit threshold, whatever came before it.
     const loose = c.got.filter((m) => /returned to normal/.test(m) && !(Math.abs(c.reg.find((t) => t.i === parseInt(m, 10))?.z) < 0.6));
     check(loose.length === 0, `...and none says "returned to normal" on a reading of 0.6 or more (${loose.join(' | ') || 'none'})`);
-    wrong = changedBad(c.s, [c.reg]);
+    const wrong = changedBad(c.s, [c.reg]);
     check(wrong.length === 0, `...and WHAT CHANGED speaks on exactly the bars where the state changed (wrong on: ${wrong.join(', ') || 'none'})`);
     c.reg.forEach((t, k) => { if (t.read && k > 0 && !c.reg[k - 1].read && t.lvl > 0 && t.kind === 0 && Math.abs(t.z) < (t.lvl === 2 ? 2 : 1)) kept += 1; });
     sent += c.got.length;
@@ -1213,9 +1126,9 @@ async function bandChecks() {
 }
 
 // ============================================================================
-// 15. TREND AND THE DAILY BAR, WITH REAL DAILY BARS
+// 14. TREND AND THE DAILY BAR, WITH REAL DAILY BARS
 async function dailyChecks() {
-  section('CONTEXT 15 — trend across one missing 4H bar with the 200-day mean live, and a daily bar that is late');
+  section('CONTEXT 14 — trend across one missing 4H bar with the 200-day mean live, and a daily bar that is late');
 
   // Real daily bars: a day short of one 4H bar is still a day, so the mean stays
   // FRESH through the gap and only the ATR is lost, for 14 bars.
@@ -1264,7 +1177,7 @@ async function dailyChecks() {
 
   // --- how old the daily bar is ---
   const rows = mk(1320), last = rows.at(-1).t, today = last - (last % DAY), date = (t) => new Date(t).toISOString().slice(0, 10);
-  const Dt = asMode(SRC, 'Detailed');
+  const Dt = asMode(SRC, 'Market detail');
   for (const [late, word, header] of [[0, 'FRESH', 'DATA OK'], [1, 'FRESH', 'DATA OK'], [2, 'OLD', 'DATA DELAYED'], [3, 'STALE', 'DATA ISSUE']]) {
     const noDay = Array.from({ length: late }, (_, k) => today - (k + 1) * DAY);
     const sma = O.sma(mapOf(rows), today - late * DAY);
@@ -1281,25 +1194,23 @@ async function dailyChecks() {
 }
 
 // ============================================================================
-// 16. ONE ALERT PER BAR
+// 15. ONE ALERT PER BAR
 async function messageChecks() {
-  section('CONTEXT 16 — every event of a bar in one alert, feed failures first');
+  section('CONTEXT 15 — every event of a bar in one alert, feed failures first');
 
   // The order, stated here and not read from the script.
   const ORDER = [
-    /^(Reference|Spot|Open interest) data became STALE$/, /^(Funding|ETF|Long liquidation|Short liquidation) adapter stopped updating \(LIKELY STALE\)$/,
-    /^OI 24H /, /^Funding (elevated|extreme) /, /^ETF (30-BAR SUM|5 CAL-DAY) /, /^Slow trend → /, /^OI 4H /, /^Premium /, /^Participation: /,
-    /^Long liquidation spike /, /^Short liquidation spike /, /^(Reference|Spot|Open interest) data available again$/, /^(Funding|ETF|Long liquidation|Short liquidation) adapter started updating again$/,
+    /^(Reference|Spot|Open interest) data became STALE$/, /^OI 24H /, /^Slow trend → /, /^OI 4H /, /^Premium /, /^Participation: /,
+    /^(Reference|Spot|Open interest) data available again$/,
   ];
   const place = (m) => ORDER.findIndex((re) => re.test(m));
   const byBar = (ctx) => Map.groupBy(ctx.alerts ?? [], (a) => a.bar_index);
 
-  // Everything at once: four adapters that spike together and stop together, and
-  // open interest that goes stale on a bar where the premium jumps and spot comes back.
-  const jump = shape([[250, 262, 5, true], [262, 264, 5.5], [330, 336, 4]], WAVE, 0, 0.0001), jumpL = shape([[250, 262, 5, true], [262, 264, 5.5], [330, 336, 4]], WAVE, 10);
-  const src = asMode(setConst(wireAll({ fund: jump, liq: jumpL, etf: shape([], WAVE, 0, 1e6) }), 'D_MA_LEN', 12), 'Detailed');
-  const B = 300, rows = patch(mk(420), B - 1, { spotClose: mk(420)[B - 1].close * 0.97 });
-  const args = { chart: rows, source: src, alertMode: 'historical', oi: without(rows, B - 5, B - 4, B - 3, B - 2, B - 1), spot: without(rows, B - 6, B - 5, B - 4, B - 3, B - 2) };
+  // Open interest goes stale on a bar where the premium jumps and spot comes back,
+  // and spot and open interest fail together earlier on.
+  const src = asMode(setConst(SRC, 'D_MA_LEN', 12), 'Market detail');
+  const B = 300, both = [200, 201, 202, 203, 204], rows = patch(mk(420), B - 1, { spotClose: mk(420)[B - 1].close * 0.97 });
+  const args = { chart: rows, source: src, alertMode: 'historical', oi: without(rows, ...both, B - 5, B - 4, B - 3, B - 2, B - 1), spot: without(rows, ...both, B - 6, B - 5, B - 4, B - 3, B - 2) };
   const sc = await scene(args), bars = byBar(sc.ctx);
   const sent = (sc.ctx.alerts ?? []).map((a) => ({ i: a.bar_index, parts: a.message.split(' + ') }));
   check(sent.length > 100 && [...bars.values()].every((l) => l.length === 1), `one alert at most on every bar (${sent.length} bars with one)`);
@@ -1311,7 +1222,7 @@ async function messageChecks() {
   const unknown = sent.flatMap((m) => m.parts).filter((m) => place(m) < 0);
   check(unknown.length === 0, `an event reads the same alone and in a list: each part is one whole event line (${[...new Set(unknown)].join(' | ') || 'all recognised'})`);
   const disorder = many.filter((m) => m.parts.some((t, k) => k > 0 && place(t) < place(m.parts[k - 1])));
-  check(disorder.length === 0, `the order is fixed: failures, then OI 24H, funding, ETF, trend, the impulses, then feeds that came back (out of order: ${disorder.map((m) => m.i).join(', ') || 'none'})`);
+  check(disorder.length === 0, `the order is fixed: failures, then OI 24H, trend, the impulses, then feeds that came back (out of order: ${disorder.map((m) => m.i).join(', ') || 'none'})`);
   const seenPlaces = new Set(many.flatMap((m) => m.parts.map(place)));
   check(seenPlaces.size === ORDER.length, `...with every kind of event met in a list of several (${seenPlaces.size} of ${ORDER.length}; missing: ${ORDER.filter((_, k) => !seenPlaces.has(k)).join(' ') || 'none'})`);
 
@@ -1320,8 +1231,8 @@ async function messageChecks() {
   const at = sent.find((m) => m.i === B)?.parts ?? [];
   check(at[0] === 'Open interest data became STALE' && at.at(-1) === 'Spot data available again' && at.some((m) => m === `Premium extreme positive premium ${pRank(n.p)} (+${(chg(rows[B - 1].t) * 100).toFixed(4)}%)`),
     `bar ${B}: the failure first, the premium in the middle, the recovery last (${at.join(' + ')})`);
-  const stop = sent.find((m) => m.parts.some((t) => /LIKELY STALE/.test(t)))?.parts ?? [];
-  check(same(stop.slice(0, 3), ['Funding', 'Long liquidation', 'Short liquidation'].map((k) => `${k} adapter stopped updating (LIKELY STALE)`)), `three feeds failing together come in feed order (${stop.join(' + ')})`);
+  const stop = sent.find((m) => m.parts.some((t) => /STALE/.test(t)))?.parts ?? [];
+  check(same(stop.slice(0, 2), ['Spot', 'Open interest'].map((k) => `${k} data became STALE`)), `two feeds failing together come in feed order (${stop.join(' + ')})`);
 
   // One event: the text it always had, and nothing around it.
   const single = sent.filter((m) => m.parts.length === 1);
@@ -1334,7 +1245,7 @@ async function messageChecks() {
 }
 
 export const GROUPS = [parityChecks, repaintChecks, windowChecks, slotChecks, syncChecks, normChecks, injectionChecks, sourceChecks, trendChecks,
-  oiEventChecks, trendEventChecks, priceChecks, adapterChecks, bandChecks, dailyChecks, messageChecks];
+  oiEventChecks, trendEventChecks, priceChecks, bandChecks, dailyChecks, messageChecks];
 
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
   // Group numbers to run, for working on one group at a time; none means all.

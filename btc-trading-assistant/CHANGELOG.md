@@ -1,6 +1,79 @@
 # Changelog
 
-## Unreleased
+## 2.0.0
+
+One release with three parts: a redesigned panel and settings, corrected market
+data, and corrected plans and alerts. Compared with 1.2.5. It adds no trading
+signal.
+
+### Upgrade steps
+
+1. Write down your settings.
+2. **Remove the indicator from the chart and add it again.** The settings were
+   removed, renamed and reordered. A chart saved with 1.x can put an old value in
+   the wrong field.
+3. Type your settings in again. For an open position, `Actual quantity` is now
+   required beside `Actual fill price`.
+4. **Delete every alert on the indicator and create it again.** An alert keeps
+   running the version and the settings it was created with.
+
+### Redesign
+
+#### Settings: 45 became 33
+
+| Removed | Why, and what to do instead |
+|---|---|
+| `Enable external context` and the eleven funding, ETF flow and liquidation settings | They needed a second indicator wired in by hand, and that value carries no timestamp, so the panel could not tell whether it was current. No plan used them. Their rows, events and alerts are gone too |
+| `Include costs in position sizing` | Costs are always part of the size. See below |
+| `Use manual entry` | Type a price in `Manual entry price`; 0 follows the current price |
+| `Use custom target` | Type a price in `Custom target price`; 0 uses `Target (R)` |
+| `Use fixed cash risk` | Type an amount in `Fixed cash risk`; 0 uses `Risk (%)` |
+| `1R / 2R / 3R reference lines`, `Break-even line` | `Draw the plan on the chart` now offers `Off`, `Entry, stop, target` and `Full` |
+
+Six settings are new, each explained in the parts below: `Actual quantity`,
+`Current stop price`, `Quantity step`, `Position leverage`, `Maintenance margin
+rate` and `Alert timing`.
+
+#### Costs are always in the size
+
+- **If you had `Include costs in position sizing` switched off, the same plan now
+  gives a smaller size.** The risk budget has to cover both cost rates as well as
+  the stop distance. Of the 30 synthetic plans used to compare this redesign with
+  the build before it, two had the switch off: a long and a short each went from
+  0.128 to 0.122 BTC. The other 28 are identical.
+- Setting both rates to 0 gives the old size back. It also removes the costs from
+  net P&L, break-even and the loss at the stop.
+
+#### Screens
+
+- **Four screens**: `Decision`, `Market detail`, `Plan detail` and `Diagnostics`.
+  They replace `Decision`, `Detailed` and `Debug`. Internal codes are on
+  Diagnostics only.
+- **Warnings are the first rows of every screen**, each on its own row.
+- **Decision has fewer rows once a position is open.** Entry price and quantity
+  share the size row, cost and break-even share one row, and so do margin and
+  liquidation. With no plan, or while planning, it is not always shorter than
+  before: the new `30D RANGE` row takes the place of a row saved.
+- **The title shows when the 4H bar closed**, as a UTC time, instead of its age.
+  It is the same text on every timeframe.
+- **New `30D RANGE` row**: the high and low of the last 30 days and where the last
+  closed 4H bar of the reference symbol sits between them. It describes the past
+  and is not a level to trade. With any 4H bar of the 30 days missing, or a high
+  equal to the low, it reads `cannot compute` and says why.
+- **The last row** is now `NO VALIDATED ENTRY SIGNAL · you choose direction and
+  stop`, on every screen.
+- **No row is dropped without notice.** The table has room for more rows than any
+  combination of settings and warnings produces.
+
+#### Fixed
+
+- **One missing 4H bar no longer hides the volatility reading for a year.** It
+  still looks back 365 days, now skips missing values, and needs 95% of the window.
+  Below that it reads `Cannot compute`.
+- **Nothing is sized from a synthetic price.** On Heikin Ashi, Renko and similar
+  charts a plan needs a typed entry and a typed stop. An ATR stop there used to be
+  accepted with a typed entry. Live P&L and distances are not shown and no plan
+  alert is sent on such a chart.
 
 ### Market data correctness
 
@@ -8,16 +81,16 @@ The market context is now the same closed 4H state on a 5m, 15m, 1H and 4H
 chart at the same moment, and data that cannot support a reading says why
 instead of printing a normal-looking one.
 
-#### Changed
+#### Changed in the readings
 
 - **A 4H chart reads the last completed 4H bar, like every other timeframe.**
   It used to read the bar still forming, so the same moment showed one reading
   on a 4H chart and another on a 15m chart, and the 4H one could change until
   the bar closed. The chart-timeframe switch is gone, and with it seven of the
-  thirteen `request.security` calls: six remain, all `[1]` with
-  `lookahead_on`. **On a 4H chart every context reading is therefore one closed
-  bar later than before.** The daily reading is unchanged — it was already the
-  previous closed day.
+  thirteen `request.security` calls. The seven in this release, one of them for
+  the 30-day range, are all `[1]` with `lookahead_on`. **On a 4H chart
+  every context reading is therefore one closed bar later than before.** The daily
+  reading is unchanged — it was already the previous closed day.
 - **Windows are lengths of time, checked against bar timestamps.** `PRICE 24H`,
   the OI changes, the 28-day slot comparison, the 30-day percentile and z-score
   windows and the daily windows used to count bars back, so a missing bar made
@@ -31,8 +104,7 @@ instead of printing a normal-looking one.
 - **Two feeds are compared only when they report the same 4H bar.** Premium,
   participation, spot RVOL and the OI changes used to accept a feed one bar
   behind, pairing prices or positions from different times. They now read
-  `TIME MISMATCH`, and a new Detailed row `Same 4H bar` states it.
-  Debug prints the feed and adapter status codes on one row to make room for it.
+  `TIME MISMATCH`, and a new Market detail row `Same 4H bar` states it.
 - **No z-score or percentile without variation.** With a standard deviation of
   zero the z-score read 0 and the percentile 100. Both are now absent and the
   row reads `NO VARIATION`.
@@ -40,21 +112,16 @@ instead of printing a normal-looking one.
   UNAVAILABLE`, `UNIT MISMATCH`, `TIME MISMATCH`, `INSUFFICIENT SAMPLE`,
   `NO VARIATION`, `NOT ENOUGH HISTORY`. The header reads `DATA DELAYED` when
   the reference feed is one bar behind.
-- **External feeds are sampled at the 4H close.** Funding, ETF flow and
-  liquidations are taken from the last chart bar before the new 4H period
-  opened, so a closed context is not paired with a value from a bar still
-  forming.
 - **A bar without a reading announces nothing.** A missing reading used to be
   remembered as "normal". One missing open-interest bar inside an extreme
   expansion sent `returned to normal`, `extreme flat — (n/a)`, `returned to
   normal` and `extreme expansion` again, and repeated it 24 hours later; a
-  missing 4H bar sent `Slow trend → near 200d (n/a ATR)`; a stale OI feed or a
-  quiet funding or ETF source wrote `returned to normal` into WHAT CHANGED.
-  Events, WHAT CHANGED and WATCH now compare a reading with the last bar that
-  had one: an unchanged state is silent across the gap, a changed one is
-  reported once. Feed failures (`data became STALE`, `stopped updating`) are
-  reported as before. An impulse still spiking after a bar with no reading is
-  not announced a second time.
+  missing 4H bar sent `Slow trend → near 200d (n/a ATR)`; a stale OI feed
+  wrote `returned to normal` into WHAT CHANGED. Events, WHAT CHANGED and WATCH now
+  compare a reading with the last bar that had one: an unchanged state is silent
+  across the gap, a changed one is reported once. Feed failures (`data became
+  STALE`) are reported as before. An impulse still spiking after a bar with no
+  reading is not announced a second time.
 - **`OI 24H` reads `INSUFFICIENT SAMPLE` on the first bar after a break**, where
   it printed `NORMAL` beside a z-score of four: its state comes from a two-bar
   average, and one bar is not two.
@@ -67,17 +134,15 @@ instead of printing a normal-looking one.
 - **The first reading after a gap continues from the state before it.** It used
   to be judged from normal, so a reading between the exit and the entry threshold
   was taken for normal: one missing 4H bar sent `near 200d` and then `above 200d`
-  for a trend that never left its side, and open interest, funding, ETF flow and
-  liquidations did the same. No threshold changed.
-- **A liquidation spike is announced once.** A bar well below average could hold
-  the spike open, and the next ordinary reading was announced as another.
+  for a trend that never left its side, and open interest did the same. No
+  threshold changed.
 - **The daily bar says which day it is.** One day late still counts as `FRESH`,
   and nothing on the panel showed it. The `Daily 200MA` row now names the day and
   says `on time` or how late, and the header adds `daily bar 1 day late`. Two days
   late reads `OLD`, which used to be worded `1D OLD`.
 - **One context alert per bar.** Several events on one bar are joined into one
   message with ` + `, feed failures first, like the plan alerts. A single event
-  reads as before. RECENT EVENTS still has one line for each.
+  reads as before. Market detail still has one line for each.
 - **The header reads `DATA DELAYED` when the daily value is `OLD`**, and the
   OI rows no longer print a rank and σ left over from the last good bar when the
   reference feed is stale.
@@ -88,13 +153,9 @@ instead of printing a normal-looking one.
 
 #### Known limits
 
-- The volatility percentile needs 2,190 consecutive 4H bars. One missing bar
-  withholds it until the window is whole again.
-- External feeds carry no timestamp from their source. The panel can say a
-  value changed; it cannot say the value is the latest.
-- None of this has been run on TradingView. The offline runtime does no type
-  checking and differs from TradingView in how it serves a bar that one feed
-  lacks; `TRADINGVIEW-VALIDATION.md` items 68–86 list what to check live.
+- None of this release has been confirmed on TradingView. The offline runtime does
+  no type checking and differs from TradingView in how it serves a bar that one
+  feed lacks; `TRADINGVIEW-VALIDATION.md` lists what to check live.
 
 ### Trade and alert correctness
 
@@ -112,10 +173,9 @@ just happened.
 - **Recreate any plan alert you have running.** Alert behaviour and message
   format changed (below), and TradingView runs an alert on the settings it was
   created with.
-- **`Include costs in position sizing` now changes the size only.** Switched
-  off, net P&L, break-even and the loss at the stop used to drop the costs too —
-  "net" P&L was the gross figure. The two rates are now charged in every money
-  figure whatever the switch says, and stay editable when it is off.
+- **Net figures always include the costs.** With `Include costs in position
+  sizing` off, net P&L, break-even and the loss at the stop used to drop the costs
+  too, so "net" P&L was the gross figure.
 
 **Fixed — position**
 
@@ -124,9 +184,9 @@ just happened.
   aid and is ignored once the position is open.
 - New `Current stop price`. Moving it changes `AT STOP NOW` — the estimated
   result if the stop fills, which is positive for a stop trailed past break-even —
-  and never changes R. `INITIAL RISK`, `AT STOP NOW`, `LIVE` and `NET P&L` are
-  four separate rows.
-- `TO STOP` is signed. A position 0.5R through its stop read `0.5R`, exactly as
+  and never changes R. `INITIAL RISK`, `AT STOP NOW` and `NET P&L` are
+  separate rows.
+- The distance to the stop is signed. A position 0.5R through its stop read `0.5R`, exactly as
   one 0.5R away from it did; it now reads `THROUGH by 0.5R`.
 - Entry, stop and target are snapped to the tick before anything is computed, so
   size, risk, drawing, alert and panel use one set of prices. The stop rounds
@@ -170,9 +230,10 @@ just happened.
 - `Alert timing`: `Bar close (confirmed)`, the default, or `Intrabar (as price
   trades)`. The once-per-level latches are `varip` so a realtime rollback cannot
   re-arm them between ticks.
-- `Show margin and estimated liquidation`, off by default: margin at a given
-  leverage and an estimated isolated-margin liquidation price, with a warning
-  when the stop is at or beyond it. Formula and limits are in the README.
+- `Position leverage`, 0 by default: any other value shows the margin and an
+  estimated isolated-margin liquidation price, with a warning when the stop is at
+  or beyond it. `Maintenance margin rate` belongs to it. Formula and limits are in
+  the README.
 
 **Not added, deliberately**
 

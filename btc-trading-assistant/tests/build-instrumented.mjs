@@ -30,16 +30,12 @@ const SCALARS = [
   ['partRaw', 't_partRaw'], ['partZ', 't_partZ'], ['partP', 't_partP'],
   ['rvolSpot', 't_rvolSpot'], ['rvolSpotZ', 't_rvolSpotZ'], ['rvolSpotP', 't_rvolSpotP'],
   ['rvolPerp', 't_rvolPerp'], ['rvolPerpZ', 't_rvolPerpZ'], ['rvolPerpP', 't_rvolPerpP'],
-  ['fundRaw', 't_fundRaw'], ['fundZ', 't_fundZ'], ['fundP', 't_fundP'],
-  ['etf5d', 't_etf5d'], ['etfZ', 't_etfZ'], ['etfP', 't_etfP'],
-  ['liqLZ', 't_liqLZ'], ['liqLP', 't_liqLP'], ['liqSZ', 't_liqSZ'], ['liqSP', 't_liqSP'],
-  ['liqBal', 't_liqBal'], ['liqBZ', 't_liqBZ'],
   ['trSt', 't_trSt'], ['oi24St', 't_oi24St'], ['trendScore', 't_trendScore'], ['rvol30', 't_rvol30'],
   ['anomCount', 't_anomCount'], ['evCount', 't_evCount'], ['rowsUsed', 't_rowsUsed'],
-  ['ctxAgeMs', 't_ctxAge'],
+  ['ctxCloseT', 't_ctxClose'], ['rngHi', 't_rngHi'], ['rngLo', 't_rngLo'], ['rngPos', 't_rngPos'],
   // --- the plan: inputs to the arithmetic, and the results costs introduced ---
   ['entryPx', 't_entry'], ['stopPx', 't_stop'], ['qty', 't_qty'], ['patr', 't_patr'],
-  ['tgtPx', 't_target'], ['riskPerUnit', 't_riskPerUnit'], ['riskBudget', 't_riskBudget'],
+  ['tgtPx', 't_target'], ['lossPerUnit', 't_riskPerUnit'], ['riskBudget', 't_riskBudget'],
   ['actRisk', 't_actRisk'], ['costStop', 't_costStop'], ['costLoadR', 't_costLoadR'],
   ['bePx', 't_bePx'], ['beBp', 't_beBp'], ['tgtGrossR', 't_tgtGrossR'], ['tgtNetR', 't_tgtNetR'],
   ['liveR', 't_liveR'], ['livePnlGross', 't_pnlGross'], ['livePnlNet', 't_pnlNet'],
@@ -55,18 +51,14 @@ const SCALARS = [
   ['rwdTop', 't_rwdTop'], ['rwdBot', 't_rwdBot'],
 ];
 
-// Discrete state, packed. Not to save plots — the instrumented build has no
-// budget to save — but because the decoders in harness.mjs are what the
-// migration differential compares against the frozen v1.0 baselines, which
-// carry the same packs. Changing the encoding would silently invalidate the
-// comparison.
-//
-// Bit order is fixed and mirrored in harness.mjs BOOL_BITS.
+// Discrete state, packed. The order is mirrored in harness.mjs (BOOL_BITS and the
+// *_KEYS lists). The frozen baselines carry their own packs, with the feeds this
+// product no longer has; the differential decodes those with its own key lists.
 const PACKS = `
-_bp = (tfOK ? 1 : 0) + (oiObs ? 2 : 0) + (partOK ? 4 : 0) + (oiOK ? 8 : 0) + (oiLooksNotional ? 16 : 0) + (changed ? 32 : 0) + (newCtx ? 64 : 0) + (planOK ? 128 : 0) + (capped ? 256 : 0) + (planActive ? 512 : 0) + (costOn ? 1024 : 0) + (stdChart ? 2048 : 0) + (qtyTooSmall ? 4096 : 0) + (linearOK ? 8192 : 0) + (planFatal ? 16384 : 0) + (needStop ? 32768 : 0) + (needFill ? 65536 : 0)
-_sp = refStat + 5 * (spotStat + 5 * (oiStat + 5 * (dailyStat + 5 * (fdStat + 5 * (etStat + 5 * (lLStat + 5 * lSStat))))))
-_dp = (oi24Dir + 1) + 3 * ((oi4Dir + 1) + 3 * ((pmDir + 1) + 3 * ((fdDir + 1) + 3 * ((etDir + 1) + 3 * ((ptDir + 1) + 3 * ((rsDir + 1) + 3 * ((rpDir + 1) + 3 * ((lqBDir + 1) + 3 * ((mechPx + 1) + 3 * (mechOi + 1))))))))))
-_lp = oi24Lvl + 3 * (oi4Lvl + 3 * (pmLvl + 3 * (fdLvl + 3 * (etLvl + 3 * (ptLvl + 3 * (rsLvl + 3 * (rpLvl + 3 * (lqLLvl + 3 * lqSLvl))))))))
+_bp = (tfOK ? 1 : 0) + (oiObs ? 2 : 0) + (partOK ? 4 : 0) + (oiOK ? 8 : 0) + (oiLooksNotional ? 16 : 0) + (changed ? 32 : 0) + (newCtx ? 64 : 0) + (planOK ? 128 : 0) + (capped ? 256 : 0) + (planActive ? 512 : 0) + (stdChart ? 2048 : 0) + (qtyTooSmall ? 4096 : 0) + (linearOK ? 8192 : 0) + (planFatal ? 16384 : 0) + (needStop ? 32768 : 0) + (needFill ? 65536 : 0)
+_sp = refStat + 5 * (spotStat + 5 * (oiStat + 5 * dailyStat))
+_dp = (oi24Dir + 1) + 3 * ((oi4Dir + 1) + 3 * ((pmDir + 1) + 3 * ((ptDir + 1) + 3 * ((rsDir + 1) + 3 * ((rpDir + 1) + 3 * ((mechPx + 1) + 3 * (mechOi + 1)))))))
+_lp = oi24Lvl + 3 * (oi4Lvl + 3 * (pmLvl + 3 * (ptLvl + 3 * (rsLvl + 3 * rpLvl))))
 plot(_bp, "t_boolPack", display = display.none)
 plot(_sp, "t_statPack", display = display.none)
 plot(_dp, "t_dirPack",  display = display.none)

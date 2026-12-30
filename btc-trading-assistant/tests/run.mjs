@@ -1,8 +1,8 @@
-import { fork } from 'node:child_process';
-import { once } from 'node:events';
 import { availableParallelism } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { results } from './harness.mjs';
+import { runSection } from './run-section.mjs';
+import { runnerChecks } from './run-section.test.mjs';
 import { datasetChecks } from './dataset.test.mjs';
 import { differential, tieDifferential, plannerDifferential } from './differential.test.mjs';
 import {
@@ -11,22 +11,31 @@ import {
   plannerChecks, alertChecks, drawingChecks, uxChecks, geometryChecks,
   scaleAlignmentChecks,
 } from './main.test.mjs';
-import { planChecks, planAlertChecks, planLoadChecks } from './plan.test.mjs';
+import { planScreenChecks, planChecks, planAlertChecks, planLoadChecks } from './plan.test.mjs';
 import { GROUPS } from './context.test.mjs';
 
 // In run order.
 const SECTIONS = {
-  datasetChecks, sourceChecks, differential, tieDifferential, plannerDifferential,
+  runnerChecks: () => runnerChecks(Object.keys(SECTIONS)), datasetChecks, sourceChecks, differential, tieDifferential, plannerDifferential,
   timeframeChecks, independenceChecks, dataHonestyChecks, semanticChecks, panelChecks,
   paletteChecks, instrumentChecks, plannerChecks, alertChecks, drawingChecks, uxChecks,
-  geometryChecks, scaleAlignmentChecks, planChecks,
+  geometryChecks, scaleAlignmentChecks, planScreenChecks, planChecks,
   planAlertChecks, planLoadChecks,
   // context1, context2, ... numbered as in their headings.
   ...Object.fromEntries(GROUPS.map((g, k) => [`context${k + 1}`, g])),
 };
 
+// `--group=1` or `--group=2` runs half of the sections, for CI: the market context,
+// and everything else. About the same time each. `--list` prints names and runs nothing.
+const groupOf = (name) => (name.startsWith('context') ? '2' : '1');
+const args = process.argv.slice(2);
+const group = args.find((a) => a.startsWith('--group='))?.slice('--group='.length);
+if (group != null && !['1', '2'].includes(group)) { console.error(`no such group: ${group} (1, 2)`); process.exit(2); }
+const names = Object.keys(SECTIONS).filter((n) => group == null || groupOf(n) === group);
+if (args.includes('--list')) { console.log(names.join('\n')); process.exit(0); }
+
 // `node tests/run.mjs <section>` runs one section and reports to the parent.
-const only = process.argv[2];
+const only = args.find((a) => !a.startsWith('--group='));
 if (only) {
   if (!SECTIONS[only]) { console.error(`no such section: ${only} (${Object.keys(SECTIONS).join(', ')})`); process.exit(2); }
   await SECTIONS[only]();
@@ -49,29 +58,11 @@ console.log('='.repeat(94));
 // SECTIONS_AT_ONCE=1 runs them one after another.
 //
 // A section that dies, exits non-zero without a failed check, or ends without
-// reporting is a failure, never a silent skip.
+// reporting is a failure, never a silent skip. See run-section.mjs.
 const total = { pass: 0, fail: 0, failures: [], known: [] };
 const self = fileURLToPath(import.meta.url);
 const started = Date.now();
 
-async function runSection(name) {
-  const t0 = Date.now(), out = [];
-  let msg = null;
-  const child = fork(self, [name], { silent: true });
-  child.stdout.on('data', (b) => out.push(b));
-  child.stderr.on('data', (b) => out.push(b));
-  child.on('message', (m) => { msg = m; });
-  // Both: `close` is the end of its output, `disconnect` the end of its messages.
-  const [[code, signal]] = await Promise.all([once(child, 'close'), once(child, 'disconnect')]);
-  const r = msg ?? { pass: 0, fail: 0, known: [], failures: [], rss: 0 };
-  if (!msg || (code !== 0 && r.fail === 0)) {
-    r.fail += 1;
-    r.failures.push(`${name} did not finish (${signal ?? `exit ${code}`})`);
-  }
-  return { ...r, name, seconds: (Date.now() - t0) / 1000, text: Buffer.concat(out).toString() };
-}
-
-const names = Object.keys(SECTIONS);
 // By far the longest section goes first, so the run does not end waiting for it alone.
 const order = names.map((_, k) => k).sort((a, b) => (names[b] === 'planChecks') - (names[a] === 'planChecks'));
 const atOnce = Number(process.env.SECTIONS_AT_ONCE ?? Math.min(4, availableParallelism()));
@@ -90,14 +81,14 @@ const flush = () => {
 await Promise.all(Array.from({ length: atOnce }, async () => {
   while (next < names.length) {
     const k = order[next++];
-    done[k] = await runSection(names[k]);
+    done[k] = await runSection(self, names[k]);
     flush();
   }
 }));
 
 console.log(`\n── TIME AND PEAK MEMORY — ${atOnce} section(s) at once ${'─'.repeat(44)}`);
 for (const r of done) console.log(`${r.name.padEnd(24)}${String(r.pass + r.fail + r.known.length).padStart(4)} checks ${r.seconds.toFixed(1).padStart(7)} s ${(r.rss / 1024 / 1024).toFixed(2).padStart(6)} GB`);
-console.log(`${'whole Pine suite'.padEnd(24)}${String(number).padStart(4)} checks ${((Date.now() - started) / 1000).toFixed(1).padStart(7)} s`);
+console.log(`${(group ? `Pine group ${group}` : 'whole Pine suite').padEnd(24)}${String(number).padStart(4)} checks ${((Date.now() - started) / 1000).toFixed(1).padStart(7)} s`);
 
 console.log(`\n${'='.repeat(94)}`);
 console.log(`${total.pass} passed, ${total.fail} failed, ${total.known.length} known issue(s)`);

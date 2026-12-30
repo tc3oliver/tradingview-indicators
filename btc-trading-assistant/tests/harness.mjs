@@ -63,33 +63,6 @@ baseline = rewrite(baseline,
   'baseline lower-tf flow');
 export const BASELINE = baseline;
 
-// Adapter rewrites. input.source() cannot be wired from Node — there is no
-// second indicator to point at — so the four adapter sources are replaced with
-// deterministic expressions at exactly the point where the user's plot would
-// arrive. Everything downstream (z, percentile, ladder, direction, freshness,
-// labels, anomalies, events, alerts) is the real code path.
-// v1.1 renamed the adapter toggles (they sit under a master switch now) while
-// the frozen v1.0 baselines still carry the old labels. One helper serves both
-// so the differential does not need two vocabularies.
-const ADAPTER_LABEL = {
-  funding: ['Funding adapter', 'Enable funding adapter'],
-  'ETF flow': ['ETF flow adapter', 'Enable ETF flow adapter'],
-  'long-liquidation': ['Long-liquidation adapter', 'Enable long-liquidation adapter'],
-  'short-liquidation': ['Short-liquidation adapter', 'Enable short-liquidation adapter'],
-};
-export const enable = (src, label) => {
-  for (const l of ADAPTER_LABEL[label] ?? []) {
-    const re = new RegExp(`input\\.bool\\(false, "${l}"`);
-    if (re.test(src)) return src.replace(re, `input.bool(true, "${l}"`);
-  }
-  throw new Error(`enable "${label}" no longer matches its source — fix the harness`);
-};
-// v1.1's master switch. Absent from the baselines, which had no such thing, so
-// a miss there is expected rather than a harness fault.
-export const extMaster = (src) =>
-  src.replace(/input\.bool\(false, "Enable external context"/, 'input.bool(true, "Enable external context"');
-export const wire = (src, label, expr) =>
-  rewrite(src, new RegExp(`\\w+\\s*= input\\.source\\(close, "  ${label}"[^\\n]*\\n`), `${expr}\n`, `wire ${label}`);
 export const setInput = (src, decl, from, to, name) =>
   rewrite(src, new RegExp(`input\\.${decl}\\(${from},`), `input.${decl}(${to},`, name);
 // v1.1 froze the research-defined windows and thresholds into constants. They
@@ -100,7 +73,7 @@ export const setConst = (src, name, v) =>
 // The offline runtime returns na for syminfo.pointvalue, syminfo.mincontract
 // and syminfo.mintick, and always reports a standard chart. Each of those is
 // read at exactly ONE site in main.pine, deliberately, so the value can be
-// substituted there — the same trick the input.source() adapters use. What is
+// substituted there. What is
 // under test is the GUARD, and the guard is downstream of the substitution.
 export const symOverride = (src, name, expr) =>
   rewrite(src, new RegExp(`^(${name}\\s*)= syminfo\\.\\w+$`, 'm'), `$1= ${expr}`, `syminfo ${name}`);
@@ -248,7 +221,7 @@ export const fin = (a) => a.filter(Number.isFinite);
 // Bit order is fixed in tests/build-instrumented.mjs and mirrored here.
 export const BOOL_BITS = {
   tfOK: 1, oiObs: 2, partOK: 4, oiOK: 8, oiNotional: 16, changed: 32, newCtx: 64,
-  planOK: 128, capped: 256, planActive: 512, costOn: 1024, stdChart: 2048,
+  planOK: 128, capped: 256, planActive: 512, stdChart: 2048,
   qtyTooSmall: 4096, linearOK: 8192, planFatal: 16384, needStop: 32768, needFill: 65536,
 };
 export const bser = (ctx, name, len) =>
@@ -261,10 +234,13 @@ export const unpack = (v, base, n) => {
   for (let i = 0; i < n; i++) { out.push(x % base); x = Math.floor(x / base); }
   return out;
 };
-export const STAT_KEYS = ['ref', 'spot', 'oi', 'daily', 'fd', 'et', 'lL', 'lS'];
-export const DIR_KEYS = ['oi24', 'oi4', 'pm', 'fd', 'et', 'pt', 'rs', 'rp', 'lqB', 'mechPx', 'mechOi'];
-export const LVL_KEYS = ['oi24', 'oi4', 'pm', 'fd', 'et', 'pt', 'rs', 'rp', 'lqL', 'lqS'];
-export const decode = (ctx) => {
+const KEYS = {
+  stat: ['ref', 'spot', 'oi', 'daily'],
+  dir: ['oi24', 'oi4', 'pm', 'pt', 'rs', 'rp', 'mechPx', 'mechOi'],
+  lvl: ['oi24', 'oi4', 'pm', 'pt', 'rs', 'rp'],
+};
+export const decode = (ctx, keys = KEYS) => {
+  const { stat: STAT_KEYS, dir: DIR_KEYS, lvl: LVL_KEYS } = keys;
   const sp = ser(ctx, 't_statPack'), dp = ser(ctx, 't_dirPack'), lp = ser(ctx, 't_lvlPack');
   const n = sp.length;
   const out = { stat: {}, dir: {}, lvl: {} };
@@ -272,7 +248,7 @@ export const decode = (ctx) => {
   for (const k of DIR_KEYS) out.dir[k] = new Array(n);
   for (const k of LVL_KEYS) out.lvl[k] = new Array(n);
   for (let i = 0; i < n; i++) {
-    const s = unpack(sp[i], 5, 8), d = unpack(dp[i], 3, 11), l = unpack(lp[i], 3, 10);
+    const s = unpack(sp[i], 5, STAT_KEYS.length), d = unpack(dp[i], 3, DIR_KEYS.length), l = unpack(lp[i], 3, LVL_KEYS.length);
     STAT_KEYS.forEach((k, j) => { out.stat[k][i] = s[j]; });
     DIR_KEYS.forEach((k, j) => { out.dir[k][i] = Number.isNaN(d[j]) ? NaN : d[j] - 1; });
     LVL_KEYS.forEach((k, j) => { out.lvl[k][i] = l[j]; });
@@ -281,11 +257,15 @@ export const decode = (ctx) => {
 };
 
 // The table is DECLARED at its worst-case height and mostly left empty, so the
-// raw cell grid always has 76 rows. Only the rows that were actually written are
+// raw cell grid is always TBL_ROWS tall. Only the rows that were actually written are
 // returned — "how tall is the panel" is a question about those, not about the
 // declaration.
+//
+// The LAST table is the panel. The script deletes and redraws it on every update,
+// but offline an update of a forming bar rolls the handle back and leaves the
+// undone table in the list, so the first one is the panel as it was at the load.
 export const readTable = (ctx) => {
-  const t = ctx.plots?.__tables__?.data?.at(-1)?.value?.[0];
+  const t = ctx.plots?.__tables__?.data?.at(-1)?.value?.at(-1);
   if (!t?.cells) return [];
   return t.cells
     .map((row) => row.map((c) => c?.text ?? '').filter((x, i) => i === 0 || x !== '').join(' | '))
@@ -366,7 +346,8 @@ export function branchTypeLint(text) {
 // The offline runtime can undo a bar and run it again, but rolls `varip` back
 // like `var`. Here every name the SOURCE declares varip keeps its value, which is
 // the one difference Pine defines between them — so declaring one `var` instead
-// changes what these tests see. This models the documented rollback; it is not a
+// changes what these tests see. A `var` array is rolled back by its contents too,
+// which the runtime alone does not do. This models the documented rollback; it is not a
 // recording of TradingView.
 export const runLive = async (src, ticks, opts = {}) => {
   const source = opts.source ?? BASE;
@@ -387,14 +368,20 @@ export const runLive = async (src, ticks, opts = {}) => {
   const varip = [...source.matchAll(/^varip\s+[\w<>]+\s+(\w+)\s*=/gm)].map((m) => m[1]);
   const held = (c) => ['var', 'let'].flatMap((k) => Object.entries(c[k] ?? {}))
     .filter(([k]) => varip.some((n) => k === n || k.endsWith(`_${n}`))).map(([, s]) => s);
-  const ctx = await p.run(source);
-  if (varip.length !== held(ctx).length) throw new Error(`runLive: ${varip.length} varip names in the source, ${held(ctx).length} found in the runtime — fix the harness`);
-  const restore = p._restoreVarState.bind(p);
+  const snapshot = p._snapshotVarState.bind(p), restore = p._restoreVarState.bind(p);
+  p._snapshotVarState = (c) => {
+    const kept = held(c);
+    const arrays = Object.values(c.var ?? {}).filter((s) => !kept.includes(s)).map((s) => s.data?.at(-1)).filter((a) => Array.isArray(a?.array));
+    return Object.assign(snapshot(c), { arrays: arrays.map((a) => [a, a.array.slice()]) });
+  };
   p._restoreVarState = (c, snap) => {
     const keep = held(c).map((s) => [s, s.data.at(-1)]);
     restore(c, snap);
+    for (const [a, was] of snap?.arrays ?? []) a.array = was.slice();
     for (const [s, v] of keep) s.data[s.data.length - 1] = v;
   };
+  const ctx = await p.run(source);
+  if (varip.length !== held(ctx).length) throw new Error(`runLive: ${varip.length} varip names in the source, ${held(ctx).length} found in the runtime — fix the harness`);
   ctx.sent = []; // messages sent, by tick
   for (const { row, isnew = false, confirmed = false } of ticks) {
     const before = ctx.alerts.length;

@@ -20,7 +20,7 @@ indicator("BTC Trading Assistant", overlay = true, max_bars_back = 2500,
 // WHAT IT DOES NOT DO
 //
 // It does not generate entry or exit signals, and the panel says so on its last
-// row, every bar: DISCRETIONARY MODE · NO AUTO ENTRIES. That is not modesty.
+// row, every bar: NO VALIDATED ENTRY SIGNAL. That is not modesty.
 // Eight pre-registered studies in this repository looked for a directional edge
 // and none produced a tradable one — see research/EVIDENCE.md. The panel
 // refuses to print a direction because there is nothing validated to print.
@@ -48,14 +48,12 @@ indicator("BTC Trading Assistant", overlay = true, max_bars_back = 2500,
 // plan is independent of all of this and works on any timeframe.
 //
 // ONE PRICE SOURCE FOR CONTEXT. Every context reading comes from the reference
-// symbol, never from the chart. The chart's own `close` is read in exactly two
-// places: the trade plan (where you want your own chart's price) and the test
-// that detects an unwired input.source() adapter.
+// symbol, never from the chart. The chart's own `close` is read in exactly one
+// place: the trade plan, where you want your own chart's price.
 //
 // ZERO CONFIGURATION FOR THE CORE. The three feeds every context reading depends
 // on — reference perpetual, spot, base-unit open interest — plus the confirmed
-// daily 200MA are default symbols. External context is off by default and blocks
-// nothing.
+// daily 200MA are default symbols.
 //
 // NO TEST INSTRUMENTATION IN THIS FILE. The offline suite observes values by
 // plotting them, which until v1.1 meant 57 hidden test plots living here and a
@@ -113,8 +111,7 @@ Z_WIN       = 180       // 30 days at 4H — window for BOTH the percentile and 
 VOL_PCT_WIN = 2190      // volatility percentile lookback, 4H bars
 RVOL_DAYS   = 28        // same-UTC-slot volume comparison window
 MIN_SAMP    = math.max(30, Z_WIN / 4)
-MAX_ANOM    = 5         // anomalies listed in Detailed
-MAX_EVENTS  = 5         // recent events listed in Detailed
+MAX_EVENTS  = 5         // recent events listed in Market detail
 
 // Schmitt-trigger thresholds, in σ of the same window as the percentile.
 // Entering costs more than staying. Display stability only — no claim of added
@@ -123,22 +120,10 @@ OI_ENTER    = 1.0
 OI_EXIT     = 0.6
 OI_XENTER   = 2.0
 OI_XEXIT    = 1.25
-FUND_ENTER  = 1.5
-FUND_EXIT   = 1.0
-FUND_XENTER = 2.5
-FUND_XEXIT  = 1.75
 PREM_ENTER  = 2.0
 PREM_XENTER = 2.75
 PART_ENTER  = 1.0
 RVOL_ENTER  = 1.5
-ETF_ENTER   = 1.0
-ETF_EXIT    = 0.6
-ETF_XENTER  = 2.0
-ETF_XEXIT   = 1.25
-LIQ_ENTER   = 1.5
-LIQ_EXIT    = 1.0
-LIQ_XENTER  = 2.5
-LIQ_XEXIT   = 1.75
 TR_ENTER    = 0.5       // ATR from the 200D
 TR_EXIT     = 0.2
 
@@ -154,9 +139,15 @@ TR_EXIT     = 0.2
 // screen is fewer inputs, not more `active =`.
 //
 // Everything else has a default that is either right or advanced. Entry follows
-// the market, the target is 2R, risk is a percentage of equity, costs are in,
-// and the position is not open yet. Each of those is overridable in a group
-// whose name says "Advanced", and nobody has to visit one to size a trade.
+// the market, the target is 2R, risk is a percentage of equity, and the position
+// is not open yet. What happens after you are in has its own group; the rest is
+// overridable in a group whose name says "Advanced", and nobody has to visit one
+// to size a trade.
+//
+// ONE FIELD, NOT A SWITCH AND A FIELD. Where 0 cannot be a real answer — an entry
+// price, a target price, a cash amount, a leverage — 0 means "use the default",
+// so there is no switch to forget. The ATR stop keeps its switch: it replaces a
+// price you typed, and that must never happen because a number was left behind.
 //
 // `active =` still greys out an input that cannot affect anything in the
 // current configuration, which is not cosmetic: an editable ATR multiple beside
@@ -175,6 +166,14 @@ dirIn  = input.string("Long", "Direction", options = ["Long", "Short"], group = 
 // type. The line drawn below is the only stop visual, and it is force_overlay.
 stopIn = input.float(0.0, "Stop price", minval = 0, group = G_PLAN, active = planOn, tooltip = "The price at which your trade idea is wrong. Type it here.\n\nNothing is sized until you set it. The tool will not guess your invalidation, because choosing it is the decision the rest of the arithmetic depends on.\n\nNot draggable: a dragged marker belongs to TradingView, not to this script, and cannot be kept on the chart's own price scale. The line the script draws is the one to trust.")
 
+G_POS = "Position — after you are in"
+// LIFECYCLE, in the words of the thing that happened rather than in the words
+// of the state machine. Internally this is still Planning / Active.
+posOpen        = input.bool(false, "Position opened", group = G_POS, active = planOn, tooltip = "Off while you are still planning: the panel shows what the position WOULD be, and how far price is from your entry.\n\nOn once you are in it: the panel switches to live R, estimated net P&L, and distance to your stop and target. It then needs what actually happened — the average price you filled at and the quantity you hold. Neither is taken from the plan: a planned size is not a position.\n\nWhile it is on, Stop price is your INITIAL stop and stays the yardstick for R. The ATR stop is a planning aid and is ignored.")
+fillIn         = input.float(0.0, "Actual fill price", minval = 0, group = G_POS, active = planOn and posOpen, tooltip = "Your average fill price, exactly as the exchange reports it. It is not rounded to the tick — an average of several fills rarely lands on one.")
+fillQtyIn      = input.float(0.0, "Actual quantity", minval = 0, group = G_POS, active = planOn and posOpen, tooltip = "The quantity you actually hold, in base units (BTC). Account equity, Risk %, Max exposure and ATR do not change it — once you are in, the size is a fact, not a calculation.")
+curStopIn      = input.float(0.0, "Current stop price (0 = initial stop)", minval = 0, group = G_POS, active = planOn and posOpen, tooltip = "Where your stop order sits NOW, if you have moved it. Leave 0 while it is still at Stop price.\n\nIt may be beyond your fill on the winning side — that is a trailed stop locking in a gain. Moving it changes what you stand to make or lose at the stop; it never changes 1R, which stays the distance from your fill to the initial stop.")
+
 G_ACCT = "Account"
 equity  = input.float(10000, "Account equity", minval = 1, group = G_ACCT, tooltip = "How much money the position size is calculated from. Usually set once and left alone.")
 riskPct = input.float(1.0, "Risk (%)", minval = 0.05, maxval = 10, step = 0.25, group = G_ACCT, tooltip = "How much of the account this trade loses if the stop is hit. 1% of a 10,000 account is 100.")
@@ -182,36 +181,26 @@ riskPct = input.float(1.0, "Risk (%)", minval = 0.05, maxval = 10, step = 0.25, 
 G_ADVP = "Advanced — plan"
 // ENTRY. Following the current price is what you want while you are still
 // deciding, so it is the default and it needs no control at all.
-useManualEntry = input.bool(false, "Use manual entry", group = G_ADVP, active = planOn, tooltip = "Off: the planned entry is the current price. On: it is the price below.")
-entryIn        = input.float(0.0, "  Manual entry price", minval = 0, group = G_ADVP, active = planOn and useManualEntry, tooltip = "Size, risk, cost, targets and break-even all update as you change it. Typed rather than dragged — see the note on Stop price.")
+entryIn    = input.float(0.0, "Manual entry price (0 = current price)", minval = 0, group = G_ADVP, active = planOn and not posOpen, tooltip = "0: the planned entry follows the current price. Any other value: that price, and size, risk, cost, targets and break-even are worked out from it. Only a typed entry can alert.\n\nTyped rather than dragged — see the note on Stop price.")
 // STOP. Deliberately NOT derived from ATR unless asked for: a stop the tool
 // chose reads as the tool deciding where your idea is wrong.
-useAtrStop     = input.bool(false, "Use ATR stop", group = G_ADVP, active = planOn, tooltip = "Off: your Stop price is used. On: the stop is placed a fixed multiple of chart ATR(14) from entry and the Stop price is ignored.\n\nA distance convention, not a prediction. Planning only: it moves with every bar, so it is ignored once Position opened is on, and it never triggers an alert.")
-atrMult        = input.float(1.5, "  ATR multiple", minval = 0.25, maxval = 10, step = 0.25, group = G_ADVP, active = planOn and useAtrStop)
+useAtrStop = input.bool(false, "Use ATR stop", group = G_ADVP, active = planOn and not posOpen, tooltip = "Off: your Stop price is used. On: the stop is placed a fixed multiple of chart ATR(14) from entry and the Stop price is ignored.\n\nA distance convention, not a prediction. Planning only: it moves with every bar, so it is ignored once Position opened is on, and it never triggers an alert.")
+atrMult    = input.float(1.5, "  ATR multiple", minval = 0.25, maxval = 10, step = 0.25, group = G_ADVP, active = planOn and not posOpen and useAtrStop)
 // TARGET. 2R by default, so the R ladder on the chart already answers "where
 // would I take it off" without anyone setting anything.
-useCustomTgt   = input.bool(false, "Use custom target", group = G_ADVP, active = planOn, tooltip = "Off: the target sits at a multiple of your risk. On: it is the price below.")
-tgtR           = input.float(2.0, "  Target (R)", minval = 0.25, maxval = 20, step = 0.25, group = G_ADVP, active = planOn and not useCustomTgt, tooltip = "In multiples of the distance from entry to stop. At 2R a winner pays twice what the stop costs.")
-tgtIn          = input.float(0.0, "  Custom target price", minval = 0, group = G_ADVP, active = planOn and useCustomTgt, tooltip = "Where you intend to close the trade in the green, as a price rather than a multiple of risk. It must be above entry for a long and below it for a short; on the wrong side the panel says so and no target is used. Typed rather than dragged — see the note on Stop price.")
-// LIFECYCLE, in the words of the thing that happened rather than in the words
-// of the state machine. Internally this is still Planning / Active.
-posOpen        = input.bool(false, "Position opened", group = G_ADVP, active = planOn, tooltip = "Off while you are still planning: the panel shows what the position WOULD be, and how far price is from your entry.\n\nOn once you are in it: the panel switches to live R, estimated net P&L, and distance to your stop and target. It then needs what actually happened — the average price you filled at and the quantity you hold. Neither is taken from the plan: a planned size is not a position.\n\nWhile it is on, Stop price is your INITIAL stop and stays the yardstick for R. The ATR stop is a planning aid and is ignored.")
-fillIn         = input.float(0.0, "  Actual fill price", minval = 0, group = G_ADVP, active = planOn and posOpen, tooltip = "Your average fill price, exactly as the exchange reports it. It is not rounded to the tick — an average of several fills rarely lands on one.")
-fillQtyIn      = input.float(0.0, "  Actual quantity", minval = 0, group = G_ADVP, active = planOn and posOpen, tooltip = "The quantity you actually hold, in base units (BTC). Account equity, Risk %, Max exposure and ATR do not change it — once you are in, the size is a fact, not a calculation.")
-curStopIn      = input.float(0.0, "  Current stop price (0 = initial stop)", minval = 0, group = G_ADVP, active = planOn and posOpen, tooltip = "Where your stop order sits NOW, if you have moved it. Leave 0 while it is still at Stop price.\n\nIt may be beyond your fill on the winning side — that is a trailed stop locking in a gain. Moving it changes what you stand to make or lose at the stop; it never changes 1R, which stays the distance from your fill to the initial stop.")
+tgtIn      = input.float(0.0, "Custom target price (0 = use Target R)", minval = 0, group = G_ADVP, active = planOn, tooltip = "0: the target sits at the multiple of your risk below. Any other value: where you intend to close the trade in the green, as a price. It must be above entry for a long and below it for a short; on the wrong side the panel says so and no target is used. Typed rather than dragged — see the note on Stop price.")
+tgtR       = input.float(2.0, "Target (R)", minval = 0.25, maxval = 20, step = 0.25, group = G_ADVP, active = planOn and tgtIn <= 0, tooltip = "In multiples of the distance from entry to stop. At 2R a winner pays twice what the stop costs.")
 
 G_ADVR = "Advanced — risk"
-useFixedCash = input.bool(false, "Use fixed cash risk", group = G_ADVR, active = planOn, tooltip = "Off: risk is a percentage of account equity. On: it is the flat amount below, whatever the account is worth.")
-riskCash     = input.float(100, "  Fixed risk amount ($)", minval = 1, group = G_ADVR, active = planOn and useFixedCash)
+riskCash     = input.float(0.0, "Fixed cash risk ($, 0 = use Risk %)", minval = 0, group = G_ADVR, active = planOn, tooltip = "0: risk is Risk (%) of account equity. Any other value: this flat amount, whatever the account is worth.")
 maxLev       = input.float(1.0, "Max exposure (x equity)", minval = 0.1, maxval = 10, step = 0.5, group = G_ADVR, active = planOn, tooltip = "Caps position notional. When the stop is very tight, an uncapped size would demand leverage; the cap keeps the size inside what you actually allow. When it binds, the panel says SIZE CAPPED and shows the risk you are ACTUALLY taking beside the one you asked for.")
 qtyStepIn    = input.float(0.0, "Quantity step (0 = from the exchange)", minval = 0, group = G_ADVR, active = planOn, tooltip = "The smallest quantity increment you can order. A planned size is rounded DOWN to it, and a size below one step is reported as not orderable.\n\n0 uses what TradingView reports for this symbol. If it reports nothing the panel says STEP UNKNOWN and the size is left unrounded — type your exchange's step here (0.001 on Binance BTCUSDT perpetual at the time of writing).")
 // LEVERAGE IS OPTIONAL AND OFF. Sizing never needs it: the size comes from the
-// risk budget and the stop. Switched on, it answers two questions and no more —
+// risk budget and the stop. Filled in, it answers two questions and no more —
 // how much margin the position ties up, and whether the stop sits beyond the
 // price at which the exchange would close the position first.
-useLev       = input.bool(false, "Show margin and estimated liquidation", group = G_ADVR, active = planOn, tooltip = "Off by default; nothing else depends on it.\n\nOn: the panel shows the margin the position needs at the leverage below and an ESTIMATED liquidation price for an ISOLATED-margin LINEAR contract, and warns when your stop is at or beyond it — a stop the exchange never reaches is not a stop.\n\nlong  = entry x (1 - 1/leverage) / (1 - maintenance rate)\nshort = entry x (1 + 1/leverage) / (1 + maintenance rate)\n\nAn estimate. It ignores fees, funding, the maintenance amount of higher position tiers, margin added later and cross margin, and exchanges liquidate on the mark price rather than the last price. Read your exchange's own figure before relying on it.")
-levIn        = input.float(5.0, "  Position leverage (x)", minval = 1, maxval = 125, step = 1, group = G_ADVR, active = planOn and useLev)
-mmrIn        = input.float(0.4, "  Maintenance margin rate (%)", minval = 0, maxval = 50, step = 0.05, group = G_ADVR, active = planOn and useLev, tooltip = "Your exchange's maintenance margin rate for this position size. 0.4% is Binance's lowest BTCUSDT perpetual tier at the time of writing; larger positions sit in higher tiers.")
+levIn        = input.float(0.0, "Position leverage (x, 0 = not shown)", minval = 0, maxval = 125, step = 1, group = G_ADVR, active = planOn, tooltip = "0 by default; the size never depends on it.\n\nAny other value: the panel shows the margin the position needs at this leverage and an ESTIMATED liquidation price for an ISOLATED-margin LINEAR contract, and warns when your stop is at or beyond it — a stop the exchange never reaches is not a stop.\n\nlong  = entry x (1 - 1/leverage) / (1 - maintenance rate)\nshort = entry x (1 + 1/leverage) / (1 + maintenance rate)\n\nAn estimate. It ignores fees, funding, the maintenance amount of higher position tiers, margin added later and cross margin, and exchanges liquidate on the mark price rather than the last price. Read your exchange's own figure before relying on it.")
+mmrIn        = input.float(0.4, "  Maintenance margin rate (%)", minval = 0, maxval = 50, step = 0.05, group = G_ADVR, active = planOn and levIn > 0, tooltip = "Your exchange's maintenance margin rate for this position size. 0.4% is Binance's lowest BTCUSDT perpetual tier at the time of writing; larger positions sit in higher tiers.")
 
 G_COST = "Advanced — costs"
 // COSTS ARE YOURS, NOT BINANCE'S. This is not a live fee lookup and does not
@@ -219,22 +208,23 @@ G_COST = "Advanced — costs"
 // the slippage you expect on ONE side. The defaults are a round 5 bp — close to
 // a USDⓈ-M taker commission with nothing allowed for slippage — and they are a
 // starting point, not a measurement of your execution.
-useCost = input.bool(true, "Include costs in position sizing", group = G_COST, tooltip = "This switch changes the SIZE and nothing else.\n\nOn: the risk budget covers the stop loss AND the cost of getting in and out, so being stopped out costs about what you said you would risk. Off: the size is computed from the stop distance alone.\n\nEither way the two rates below are charged in every money figure — net P&L, break-even, the estimated result at the stop and at the target. Switching this off does not make trading free; set the rates to 0 if you really want gross numbers.\n\nFunding is NOT included anywhere: it depends on how long you hold and on a rate that changes every interval.")
-entryBp = input.float(5.0, "  Entry cost (bp)", minval = 0, maxval = 200, step = 0.5, group = G_COST, tooltip = "Commission + expected slippage for the ENTRY side, in basis points of notional. 1 bp = 0.01%.")
-exitBp  = input.float(5.0, "  Exit cost (bp)",  minval = 0, maxval = 200, step = 0.5, group = G_COST, tooltip = "Same, for the EXIT side. Applied at whatever price you exit at — the stop, the target, or the current price.")
+//
+// ALWAYS IN THE SIZE. The risk budget covers the stop loss AND the cost of getting
+// in and out, so being stopped out costs about what you said you would risk. For a
+// gross size, set both rates to 0.
+entryBp = input.float(5.0, "Entry cost (bp)", minval = 0, maxval = 200, step = 0.5, group = G_COST, tooltip = "Commission + expected slippage for the ENTRY side, in basis points of notional. 1 bp = 0.01%.\n\nBoth cost rates are part of the position size and of every money figure. Funding is NOT included anywhere: it depends on how long you hold and on a rate that changes every interval.")
+exitBp  = input.float(5.0, "Exit cost (bp)", minval = 0, maxval = 200, step = 0.5, group = G_COST, tooltip = "Same, for the EXIT side. Applied at whatever price you exit at — the stop, the target, or the current price.")
 
 G_UI = "Display"
 showTable = input.bool(true, "Dashboard", group = G_UI)
 // DISPLAY MODE IS PRESENTATION AND NOTHING ELSE. It selects which rows are
 // drawn. It does not reach a measurement, a threshold, a state definition, an
-// event or an alert — every observable output is bit-identical in all three
+// event or an alert — every observable output is bit-identical in all four
 // modes, which the test suite asserts bar by bar.
-dispMode  = input.string("Decision", "Detail level", options = ["Decision", "Detailed", "Debug"], group = G_UI, tooltip = "Decision: the market in three lines and your trade plan. No z-scores, no percentiles, no research vocabulary.\n\nDetailed: every measure with its raw value, percentile and σ, every feed's freshness, and the event list.\n\nDebug: Detailed plus sample counts, exact σ, status codes and internal state codes.")
+dispMode  = input.string("Decision", "Detail level", options = ["Decision", "Market detail", "Plan detail", "Diagnostics"], group = G_UI, tooltip = "Decision: the market in a few lines, or your trade plan once you have one.\n\nMarket detail: every market reading with its rank and σ, what changed, and how fresh each feed is.\n\nPlan detail: every number behind the trade plan.\n\nDiagnostics: internal state, for reporting a problem. Nothing in it is a reading.")
 panelSize = input.string("Normal", "Panel size", options = ["Compact", "Normal", "Large"], group = G_UI)
 tblPos    = input.string("Middle right", "Position", options = ["Middle right", "Bottom right", "Top right", "Middle left", "Bottom left", "Top left"], group = G_UI, tooltip = "Middle right by default, arrived at by trying the other two on a real chart. The TOP of the chart carries the symbol and OHLC header, which covers a panel placed in either top corner. The right side carries the price scale, whose current-price label follows price and can cross a panel at any height.\n\nMiddle right avoids the header, which is fixed, and accepts the label, which is not: no position on this chart is collision-free, and one that moves is easier to live with than one that is always wrong.")
-showViz   = input.bool(true, "Draw the plan on the chart", group = G_UI, active = planOn)
-showR     = input.bool(true, "  1R / 2R / 3R reference lines", group = G_UI, active = planOn and showViz)
-showBE    = input.bool(true, "  Break-even line", group = G_UI, active = planOn and showViz)
+drawMode  = input.string("Full", "Draw the plan on the chart", options = ["Off", "Entry, stop, target", "Full"], group = G_UI, active = planOn, tooltip = "Entry, stop, target: those three lines and the risk and reward zones.\n\nFull: also break-even and the 1R / 2R / 3R reference lines.")
 showMa    = input.bool(false, "Daily 200MA", group = G_UI, tooltip = "Off by default. The MARKET row already states where price sits relative to it.")
 
 G_ALERT = "Plan alerts"
@@ -244,40 +234,14 @@ alertsOn = input.bool(false, "Enable plan alerts", group = G_ALERT, tooltip = "P
 alertWhen = input.string(AL_CLOSE, "  Alert timing", options = [AL_CLOSE, AL_TICK], group = G_ALERT, active = alertsOn, tooltip = "Bar close (default): a level is checked once, when the bar closes, against the bar's whole range. A wick through the level counts and is reported at that close — up to one bar late, never repainted, and a stop and target in one bar arrive as one message.\n\nIntrabar: fires on the first tick that trades at or through the level, once per level. A wick counts the moment it happens.\n\nBar close is the default because the alert is a notification, not the stop itself — your stop order on the exchange is what protects the position — and a confirmed bar is the only timing whose behaviour is the same on every tick feed.")
 alertR   = input.bool(false, "  Also alert at 1R / 2R / 3R", group = G_ALERT, active = alertsOn, tooltip = "Off by default: three extra levels is three times the noise, and the target alert already covers the exit you planned.")
 
-G_EXT = "Advanced — external context"
-// ADAPTER CONTRACT. An input.source() carries a number and nothing else — no
-// unit, no timestamp, no statement of what one observation represents. Every
-// assumption the script would otherwise have to guess is an explicit input, and
-// where the assumption cannot be checked the reading is withheld rather than
-// computed from a guess.
-extOn      = input.bool(false, "Enable external context", group = G_EXT, tooltip = "Master switch for funding, ETF flow and liquidation adapters. All of them read a plot from ANOTHER indicator on the same chart; none is needed for market context or for the trade plan.")
-useFunding = input.bool(false, "Funding adapter",           group = G_EXT, active = extOn)
-extFunding = input.source(close, "  Aggregated funding rate", group = G_EXT, active = extOn and useFunding, tooltip = "Reads DATA UNAVAILABLE until enabled AND wired to a plot other than the chart's close.")
-fundUnit   = input.string("Decimal (0.0001 = 0.01%)", "  Funding unit", options = ["Decimal (0.0001 = 0.01%)", "Percent (0.01 = 0.01%)", "Basis points (1 = 0.01%)"], group = G_EXT, active = extOn and useFunding, tooltip = "The z-score and percentile do not care about scale, but the printed rate does. Get this wrong and the FUNDING row is off by 100x while still looking plausible.")
-useEtf     = input.bool(false, "ETF flow adapter",         group = G_EXT, active = extOn)
-extEtf     = input.source(close, "  US spot BTC ETF net flow", group = G_EXT, active = extOn and useEtf)
-etfShape   = input.string("Daily value, repeated within the day", "  ETF source shape", options = ["Daily value, na except on a new observation", "Daily value, repeated within the day", "Per-bar increment"], group = G_EXT, active = extOn and useEtf, tooltip = "ETF flow is published DAILY, on US trading days only. What the script can compute — and what it is allowed to call the result — depends entirely on which of these your plot is.\n\nna except on a new observation: the ONLY shape that supports a true 'last five observations' total. Row reads ETF LAST 5 OBS.\n\nRepeated within the day: a daily figure carried across all six 4H bars. The total then samples one bar per CALENDAR day, so a weekend or a holiday re-counts the previous session. Row reads ETF 5 CAL-DAY and it is not a five-trading-day flow.\n\nPer-bar increment: each 4H bar carries its own separate flow. Row reads ETF 30-BAR SUM.")
-useLiqL    = input.bool(false, "Long-liquidation adapter",  group = G_EXT, active = extOn)
-extLiqL    = input.source(close, "  Long liquidations",     group = G_EXT, active = extOn and useLiqL, tooltip = "Notional or contracts — for the LONG LIQ row itself either is fine, because only its own percentile is read.")
-useLiqS    = input.bool(false, "Short-liquidation adapter", group = G_EXT, active = extOn)
-extLiqS    = input.source(close, "  Short liquidations",    group = G_EXT, active = extOn and useLiqS)
-liqPaired  = input.bool(false, "  Long and short liquidations share one source and unit", group = G_EXT, active = extOn and useLiqL and useLiqS, tooltip = "LIQ BALANCE is (long - short) / (long + short). That subtraction is only meaningful if both inputs are the same quantity, in the same unit, from the same provider. Landing in [-1, +1] proves nothing — two unrelated scales also land in [-1, +1]. Leave this OFF unless you know both plots match; the balance then reads DATA INCOMPARABLE instead of inventing a number.")
-
 G_SYM = "Advanced — market context symbols"
 refSym  = input.symbol("BINANCE:BTCUSDT.P",    "BTC reference (perpetual)", group = G_SYM, tooltip = "EVERY context reading comes from this symbol: trend, ATR, realised volatility, 24H change, daily 200MA, 12W momentum, perp RVOL, and the numerator of the perp premium. The chart's own symbol is never used for a context reading, so the readings do not change when you switch charts.")
 spotSym = input.symbol("BINANCE:BTCUSDT",      "Spot",                      group = G_SYM, tooltip = "Denominator of the perp premium, and the spot side of the participation ratio.")
 oiSym   = input.symbol("BINANCE:BTCUSDT.P_OI", "Open interest",             group = G_SYM, tooltip = "Must be BASE-UNIT (BTC) open interest. A USD-notional feed is rejected at runtime: it moves with price and cannot measure positioning.")
 
-// The master switch is AND-ed into every adapter, so turning external context
-// off cannot leave one of them quietly live.
-fundingOn = extOn and useFunding
-etfOn     = extOn and useEtf
-liqLOn    = extOn and useLiqL
-liqSOn    = extOn and useLiqS
-pairedOn  = extOn and liqPaired
-
 modeDecision = dispMode == "Decision"
-modeDebug    = dispMode == "Debug"
+modeMarket   = dispMode == "Market detail"
+modePlan     = dispMode == "Plan detail"
 
 // ------------------------------------------------------------ 3. helpers ----
 // Every ta.* call in this file runs UNCONDITIONALLY and is masked afterwards.
@@ -300,13 +264,11 @@ modeDebug    = dispMode == "Debug"
 //   SLOT RVOL           28 days         RVOL_MIN_DAYS same-slot bars slotRvolV
 //   ATR(14)             14 bars = 56 h  14 consecutive bars          ATR_BARS
 //   REALISED VOL        30 returns = 5d 31 consecutive bars          RV_BARS
-//   VOL PERCENTILE      2190 bars = 365d  all of them, consecutive   VOL_WIN
+//   VOL PERCENTILE      2190 bars = 365d  95% of them                ctxVolPct
+//   30D RANGE           180 bars = 30 d 180 consecutive bars         RANGE_BARS
 //   PERCENTILE / Z      30 days         MIN_SAMP samples, sd > 0     validNorm
 //   DAILY 200MA         200 days        200 consecutive daily bars   ctxDailyMa
 //   MOMENTUM 12W        84 days         85 consecutive daily bars    ctxDailyMom
-//   ETF 5 CAL-DAY       5 days          all five daily samples       section 7
-//   ETF 30-BAR SUM      5 days          none (no bar = no flow)      section 7
-//   ETF LAST 5 OBS      <= 15 days      5 observations               sumLastValid
 
 // The slot comparison is a mean of same-time-of-day volumes over 28 days. It
 // used to be released on 5 of them. Three weeks of the four is the floor now:
@@ -318,6 +280,8 @@ RVOL_MIN_DAYS = 21
 // Bars each built-in window needs. Named so the gate and the window cannot drift.
 ATR_BARS   = 14
 RV_BARS    = 30
+RANGE_BARS = 180       // 30 days at 4H
+VOL_MIN    = 0.95      // share of the year the volatility percentile needs
 // Daily windows. Constants so the offline suite can shorten them; not settings.
 D_MA_LEN   = 200
 D_MOM_DAYS = 84
@@ -417,22 +381,6 @@ bufPush(a, v, cap) =>
     while array.size(a) > cap
         array.shift(a)
 
-// Sum of the last k VALID observations in the buffer, looking back at most
-// maxBack context bars OF TIME. na until k of them exist. Used for the ETF total,
-// where "the last five observations" and "the last five calendar days" are
-// different things.
-sumLastValid(a, aT, k, maxBack) =>
-    float s = 0.0
-    int got = 0
-    tNow = bufAt(aT, 0)
-    for i = 0 to maxBack - 1
-        v = bufAt(a, i)
-        age = tNow - bufAt(aT, i)
-        if got < k and not na(v) and not na(age) and age < maxBack * CTX_MS
-            s += v
-            got += 1
-    got >= k ? s : na
-
 // ---- context measurements, evaluated inside a request.security context ------
 // Each of these runs on the 4H bars of the symbol being requested, so their
 // windows are 4H windows on every chart. Every ta.* call has exactly ONE call
@@ -518,16 +466,41 @@ slotRvolV(days) =>
 
 // Realised volatility of the context's own closes, annualised from 4H bars. Two
 // call sites (the value itself and the percentile of it); both run
-// unconditionally, so each ta.stdev instance sees an unbroken window. Released
-// in chart scope only while ctxRun() covers the window, so neither the zero the
+// unconditionally, so each ta.stdev instance sees an unbroken window. Used
+// only while ctxRun() covers the window, so neither the zero the
 // first loaded bar contributes nor a return measured across a gap ever reaches
 // a reading.
 ctxRvol30() =>
     lr = not na(close[1]) and close > 0 and close[1] > 0 ? math.log(close / close[1]) : 0.0
     ta.stdev(lr, RV_BARS) * math.sqrt(365.0 * BARS_PER_DAY)
 
+// The rank of the current volatility among those of the 365 days before it, by
+// timestamp. A bar whose volatility could not be computed is skipped, never filled
+// in, and the rank exists only while VOL_MIN of the window's bars have one: one
+// missing 4H bar costs 31 of the 2,190 and must not cost the reading for a year.
 ctxVolPct(len) =>
-    ta.percentrank(ctxRvol30(), len)
+    var array<float> a = array.new_float(0)
+    var array<int> aT = array.new_int(0)
+    v = ctxRvol30()
+    rv = ctxRun() >= RV_BARS ? v : na
+    bufPush(a, rv, len + 1)
+    bufPush(aT, int(time), len + 1)
+    need = math.ceil(VOL_MIN * (len + 1))
+    float pct = na
+    // The walk is len steps long, so it is skipped while it cannot succeed.
+    if not na(rv) and array.size(a) >= need
+        [z, p, n] = validNorm(rv, a, aT, len + 1, need)
+        pct := p
+    pct
+
+// Highest and lowest price of the last 30 days of 4H bars. Released in chart scope
+// only while ctxRun() covers the window: with a bar missing the extreme may have
+// been in it.
+ctxHi() =>
+    ta.highest(high, RANGE_BARS)
+
+ctxLo() =>
+    ta.lowest(low, RANGE_BARS)
 
 // Change against the bar that opened exactly 24 hours earlier. That bar is six
 // back only while none is missing, so it is found by timestamp; if it does not
@@ -564,14 +537,9 @@ f2(x)    => na(x) ? "n/a" : str.tostring(x, "#.##")
 sgn2(x)  => na(x) ? "n/a" : (x >= 0 ? "+" : "") + str.tostring(x, "#.##")
 pctS(x)  => na(x) ? "n/a" : (x >= 0 ? "+" : "") + str.tostring(x * 100, "#.##") + "%"
 pRank(x) => na(x) ? "—" : str.tostring(x, "#.#") + "p"
-// Funding and the perp premium live in the fourth decimal of a percent. Two
-// decimals would print every one of them as 0.00%.
+// The perp premium lives in the fourth decimal of a percent. Two decimals would
+// print every one of them as 0.00%.
 pct4(x) => na(x) ? "n/a" : (x >= 0 ? "+" : "") + str.tostring(x * 100, "#.####") + "%"
-// Liquidation and ETF notionals arrive in whatever unit the user's plot uses,
-// often nine figures. Shown compactly; the percentile beside it is what matters.
-big(x) =>
-    a = na(x) ? 0.0 : math.abs(x)
-    na(x) ? "n/a" : a >= 1e9 ? str.tostring(x / 1e9, "#.##") + "B" : a >= 1e6 ? str.tostring(x / 1e6, "#.##") + "M" : a >= 1e3 ? str.tostring(x / 1e3, "#.##") + "K" : str.tostring(x, "#.##")
 // Prices and money in the Decision panel, digit-grouped so a five-figure BTC
 // price reads at a glance.
 px(x)   => na(x) ? "n/a" : str.tostring(x, "#,###.##")
@@ -583,9 +551,8 @@ rAbs(x) => na(x) ? "n/a" : str.tostring(x, "#.##") + "R"
 // ------------------------------------------------------ 4. data requests ----
 // Everything that needs deep 4H HISTORY of a single symbol is computed INSIDE
 // that symbol's 4H context and returned as a finished number. That is why this
-// indicator can run on a 5m chart: the 14-bar ATR, ta.stdev(..., 30) and
-// ta.percentrank(..., 2190) step once per 4H bar because they are evaluated on
-// 4H bars, not because anything here re-implements them.
+// indicator can run on a 5m chart: the 14-bar ATR, the 30-bar volatility and its
+// 2190-bar percentile step once per 4H bar because they are evaluated on 4H bars.
 //
 // EVERY REQUEST RETURNS THE PREVIOUS BAR, WITH LOOKAHEAD ON. `[1]` and
 // lookahead_on are interdependent and together are the documented
@@ -628,6 +595,9 @@ VOL_WIN    = VOL_PCT_WIN > 2400 ? 2400 : VOL_PCT_WIN
 [atrRaw, rvol30Raw, volPctRaw] = request.security(refSym, CTX_TF,
      [ctxAtr(ATR_BARS)[1], ctxRvol30()[1], ctxVolPct(VOL_WIN)[1]], lookahead = barmerge.lookahead_on, ignore_invalid_symbol = true, calc_bars_count = CTX_BARS)
 
+[hiRaw, loRaw] = request.security(refSym, CTX_TF,
+     [ctxHi()[1], ctxLo()[1]], lookahead = barmerge.lookahead_on, ignore_invalid_symbol = true, calc_bars_count = CTX_BARS)
+
 [px24Raw, ctxRunRaw] = request.security(refSym, CTX_TF,
      [ctxPx24()[1], ctxRun()[1]], lookahead = barmerge.lookahead_on, ignore_invalid_symbol = true, calc_bars_count = CTX_BARS)
 
@@ -637,10 +607,12 @@ VOL_WIN    = VOL_PCT_WIN > 2400 ? 2400 : VOL_PCT_WIN
 // on the same condition; its gate here states the rule in one place.
 //   ATR(14)         14 bars            13 steps
 //   realised vol    30 returns         30 steps
-//   percentile      VOL_WIN + 1 values of the above, VOL_WIN + 30 steps
+//   30-day range    180 bars           179 steps
+// The volatility percentile has its own rule, stated where it is computed.
 atr14       = ctxRunRaw >= ATR_BARS - 1 ? atrRaw : na
 rvol30      = ctxRunRaw >= RV_BARS ? rvol30Raw : na
-volPctClean = ctxRunRaw >= VOL_WIN + RV_BARS ? volPctRaw : na
+rangeHi     = ctxRunRaw >= RANGE_BARS - 1 ? hiRaw : na
+rangeLo     = ctxRunRaw >= RANGE_BARS - 1 ? loRaw : na
 
 [spotC, rvolSpotRaw, spotT] = request.security(spotSym, CTX_TF,
      [close[1], slotRvolV(RVOL_DAYS)[1], ctxT()[1]], lookahead = barmerge.lookahead_on, ignore_invalid_symbol = true, calc_bars_count = CTX_BARS)
@@ -683,28 +655,16 @@ if newCtx
 // clock rather than the chart's.
 ctxTime = time - time % CTX_MS - CTX_MS
 
-// HOW OLD THE READING IS, in milliseconds between the close of the context bar
-// actually held and the open of this chart bar. This is what stops a reader
-// believing the 4H numbers refresh every 5m bar: the panel prints "closed 1h 20m
-// ago" and the number is literally true. It is measured from the bar that came
-// back, not from the one that was expected, so a feed running a bar behind says
-// so here as well as in DATA.
-ctxAgeMs = na(rT) ? na : time - (rT + CTX_MS)
-
-ctxAgeTxt(ms) =>
-    string s = "no closed 4H bar yet"
-    if not na(ms) and ms <= 0
-        s := "closed at this bar's open"
-    else if not na(ms)
-        h = math.floor(ms / 3600000.0)
-        m = math.floor((ms % 3600000.0) / 60000.0)
-        s := "closed " + (h > 0 ? str.tostring(h, "#") + "h " : "") + str.tostring(m, "#") + "m ago"
-    s
+// WHEN THE BAR HELD CLOSED, in UTC. An absolute time is the same text on every
+// timeframe and stays true while the panel waits for its next update, which an
+// elapsed time does not. It comes from the bar that came back, not from the one
+// that was expected, so a feed running a bar behind says so here as well.
+ctxCloseT   = rT + CTX_MS
+ctxCloseTxt = na(rT) ? "no closed 4H bar yet" : "closed " + str.format_time(ctxCloseT, "yyyy-MM-dd HH:mm", "UTC") + " UTC"
 
 // ------------------------------------------- 6. availability / freshness ----
 // STATUS CODES, one vocabulary for every feed:
-//   0 UNAVAILABLE   nothing there, or the adapter is switched off
-//   1 MISCONFIGURED enabled but still pointed at the chart's own close
+//   0 UNAVAILABLE   nothing there
 //   2 STALE         present but too old to describe the current context bar
 //   3 OLD           one period behind — usable, and always said to be old
 //   4 FRESH         the bar that was expected, by its own timestamp
@@ -719,22 +679,6 @@ ctxAgeTxt(ms) =>
 //   INSUFFICIENT SAMPLE  the window cannot be filled: too few samples, a gap in
 //                        the bars, or an endpoint that does not exist.
 //   NO VARIATION         enough samples, all of them identical.
-//
-// The four input.source() adapters are a DIFFERENT KIND OF MEASUREMENT and get a
-// different vocabulary. They carry no upstream timestamp, so the only thing
-// observable is whether the number changed. A live feed that legitimately
-// repeats a value — funding pinned at the same rate, zero ETF flow on a holiday,
-// a quiet period with no liquidations — is indistinguishable from a dead one. So
-// they report UPDATE ACTIVITY, not freshness, and the words say so:
-//   ACTIVE / UNCHANGED 1 BAR / LIKELY STALE / MISCONFIGURED / UNAVAILABLE
-// Readings are still suppressed at LIKELY STALE, because acting on a possibly
-// dead feed is worse than losing a possibly live one. That is a conservative
-// choice, not a proof that the feed is dead. All three thresholds are counted in
-// 4H CONTEXT bars, so they mean the same number of hours on every chart.
-BARS_STALE_FUNDING = 6      // settles every 8h; unchanged > 24h is suspect
-BARS_STALE_ETF     = 30     // daily and business-day only; > 5 days is suspect
-BARS_STALE_LIQ     = 6
-
 barsBehind(feedT) =>
     na(feedT) ? na : math.floor((ctxTime - feedT) / 14400000.0)
 
@@ -784,119 +728,10 @@ spotOK  = spotStat >= 3
 dailyOK = dailyStat >= 3
 oiOK    = oiStat >= 3
 
-// An unwired input.source() returns exactly its default — no na, no sentinel —
-// so "user picked close" is indistinguishable from "user picked nothing". The
-// toggle is the contract; the comparison catches enabling without wiring.
-//
-// This is one of only two places the chart's own `close` is read, and it never
-// reaches a context measurement: it is a wiring test, not a price. It stays on
-// CHART bars deliberately — the adapter plot is a chart-timeframe series, so
-// "has this ever differed from close recently" is a chart-timeframe question.
-//
-// Read as of the previous chart bar, like everything else: the bar still forming
-// must not be able to change what the panel says about a closed one.
-onChartClose(src) =>
-    h = ta.highest(math.abs(src - close), 50)[1]
-    // na for the first 50 bars: not enough history to tell a wired plot from the
-    // chart's own close. Default to "not wired" — an adapter that has not yet
-    // proved itself must not produce readings.
-    na(h) or h <= 0
-
-// Both counters below hold per-call-site state and are stepped on the CONTEXT
-// clock, so "unchanged for 6 bars" means 24 hours on a 5m chart just as it does
-// on a 4H one. They measure elapsed context TIME since the last change, in 4H
-// units, so a missing context bar still counts for the four hours it lasted.
-// Each is called exactly once and unconditionally; a skipped call would
-// desynchronise its counter forever.
-staleBars(src, step, t) =>
-    var int n = 999
-    var float lastV = na
-    var int changedT = na
-    if step
-        if not na(src) and not na(lastV)
-            if src != lastV
-                changedT := t
-            n := na(changedT) ? 999 : math.round((t - changedT) / 14400000.0)
-        lastV := src
-    n
-
-// Context bars since the source last carried a value at all. The na-gated ETF
-// shape is SUPPOSED to be na on the bars that carry no new figure, so for that
-// shape "na" means "no observation this bar", not "no feed" — and its update
-// activity has to be measured on arrivals rather than on changes.
-barsSinceValue(src, step, t) =>
-    var int n = 999
-    var int valueT = na
-    if step
-        if not na(src)
-            valueT := t
-        n := na(valueT) ? 999 : math.round((t - valueT) / 14400000.0)
-    n
-
-// Canonical funding: a decimal fraction per settlement, whatever the plot uses.
-// Scale never reaches the z-score or the percentile — both are scale-free — but
-// it is the whole of the printed rate.
-fundScale = fundUnit == "Percent (0.01 = 0.01%)" ? 0.01 : fundUnit == "Basis points (1 = 0.01%)" ? 0.0001 : 1.0
-fundCanon = extFunding * fundScale
-
-// THE ADAPTER SAMPLE FOR A CONTEXT BAR is the value the plot held on the last
-// chart bar BEFORE the new 4H period opened — the close of the 4H bar the
-// context reports, on every timeframe. Reading the current chart bar instead
-// would pair a closed 4H context with a value from the bar still forming, which
-// repaints on a live bar and is a different moment on a 4H chart than on a 5m.
-// Held between context bars, so every reading below is the sampled value.
-fundPrev = fundCanon[1]
-etfPrev  = extEtf[1]
-liqLPrev = extLiqL[1]
-liqSPrev = extLiqS[1]
-var float fundCtx = na
-var float etfCtx  = na
-var float liqLCtx = na
-var float liqSCtx = na
-if newCtx
-    fundCtx := fundPrev
-    etfCtx  := etfPrev
-    liqLCtx := liqLPrev
-    liqSCtx := liqSPrev
-etfNaGated   = etfShape == "Daily value, na except on a new observation"
-etfDailyMode = etfShape == "Daily value, repeated within the day"
-
-// onChartClose() reads the RAW input, before canonicalisation: the wiring test
-// compares against the chart's close. staleBars() reads the sample; a positive
-// rescale cannot change whether a value moved.
-fdHeld = staleBars(fundPrev, newCtx, rT)
-etHeld = staleBars(etfPrev, newCtx, rT)
-lLHeld = staleBars(liqLPrev, newCtx, rT)
-lSHeld = staleBars(liqSPrev, newCtx, rT)
-fdWired = not onChartClose(extFunding)
-etWired = not onChartClose(extEtf)
-lLWired = not onChartClose(extLiqL)
-lSWired = not onChartClose(extLiqS)
-
-adapterStat(enabled, src, wired, held, staleAfter) =>
-    not enabled ? 0 : na(src) ? 0 : not wired ? 1 : held > staleAfter ? 2 : held >= 1 ? 3 : 4
-
-fdStat = adapterStat(fundingOn, fundCtx, fdWired, fdHeld, BARS_STALE_FUNDING)
-// An na-gated source proves it is wired the instant it produces an na: the
-// chart's own close is never na, so the wiring test that works for the other
-// three adapters is neither needed nor usable here.
-etfObsAge = barsSinceValue(etfPrev, newCtx, rT)
-etfNaSeen = ta.highest(na(extEtf) ? 1.0 : 0.0, 200)[1] > 0
-etStat = not etfOn ? 0 : etfNaGated ? (not (etfNaSeen or etWired) ? 1 : etfObsAge > BARS_STALE_ETF ? 2 : etfObsAge >= 1 ? 3 : 4) : adapterStat(etfOn, etfCtx, etWired, etHeld, BARS_STALE_ETF)
-lLStat = adapterStat(liqLOn, liqLCtx, lLWired, lLHeld, BARS_STALE_LIQ)
-lSStat = adapterStat(liqSOn, liqSCtx, lSWired, lSHeld, BARS_STALE_LIQ)
-
-fundOK = fdStat >= 3
-etfOK  = etStat >= 3
-liqLOK = lLStat >= 3
-liqSOK = lSStat >= 3
-liqOK  = liqLOK and liqSOK
-
 // -------------------------------------------------- 7. the context buffers --
 // One append per completed 4H bar. Everything that needs a 4H WINDOW but cannot
 // be computed inside a single symbol's request context lives here: the perp
-// premium and the participation ratio need two symbols, and the four adapters
-// are chart-level series with no symbol at all. A missing observation is pushed
+// premium and the participation ratio need two symbols. A missing observation is pushed
 // as na so the window keeps its alignment and its sample set stays honest.
 //
 // bT is the context bar time of every append. All buffers are appended together,
@@ -910,15 +745,6 @@ var array<float> bPrem  = array.new_float(0)
 var array<float> bPart  = array.new_float(0)
 var array<float> bRvSp  = array.new_float(0)
 var array<float> bRvPp  = array.new_float(0)
-var array<float> bFund  = array.new_float(0)
-var array<float> bEtfIn = array.new_float(0)   // the adapter's raw value
-var array<float> bEtf5  = array.new_float(0)
-var array<float> bEtfS  = array.new_float(0)   // ETF sample set (see validNorm)
-var array<float> bLiqL  = array.new_float(0)
-var array<float> bLiqS  = array.new_float(0)
-var array<float> bLiqB  = array.new_float(0)
-
-ETF_MAXBACK = 90    // 15 calendar days: five sessions survive two weekends and a holiday
 
 // --- raw 4H measurements, masked by availability -------------------------
 // BOTH endpoints of a change must be valid observations. An earlier build only
@@ -936,16 +762,6 @@ partOKRaw   = not na(rvolSpotU) and not na(rvolPerpRaw) and rvolPerpRaw > 0 and 
 // Log ratio so a spot surge and a perp surge are symmetric around zero.
 partRawU    = partOKRaw ? math.log(rvolSpotU / rvolPerpRaw) : na
 
-// Liquidation balance. The ratio is dimensionless, which is NOT the same as
-// unit-free: (L - S) / (L + S) subtracts one feed from the other, so it means
-// something only when both are the same quantity, in the same unit, from the
-// same provider. Two mismatched scales also land inside [-1, +1] and look
-// perfectly reasonable. So the pairing has to be declared, and without the
-// declaration the balance is not computed at all.
-liqSum   = (na(liqLCtx) ? 0.0 : liqLCtx) + (na(liqSCtx) ? 0.0 : liqSCtx)
-liqBalU  = liqSum > 0 ? ((na(liqLCtx) ? 0.0 : liqLCtx) - (na(liqSCtx) ? 0.0 : liqSCtx)) / liqSum : na
-liqBalOK = liqLOK and liqSOK and pairedOn
-
 if newCtx
     bufPush(bT, rT, BUF_CAP)
     bufPush(bOi, oiObs ? oiRaw : na, BARS_PER_DAY + 1)
@@ -962,58 +778,10 @@ if newCtx
     bufPush(bPart, partRawU, BUF_CAP)
     bufPush(bRvSp, rvolSpotU, BUF_CAP)
     bufPush(bRvPp, rvolPerpRaw, BUF_CAP)
-    bufPush(bFund, fundingOn ? fundCtx : na, BUF_CAP)
-    bufPush(bEtfIn, etfOn ? etfCtx : na, ETF_MAXBACK)
-    bufPush(bLiqL, liqLOn ? liqLCtx : na, BUF_CAP)
-    bufPush(bLiqS, liqSOn ? liqSCtx : na, BUF_CAP)
-    bufPush(bLiqB, liqBalU, BUF_CAP)
-
-// --- ETF five-day flow, in whatever "five days" means for this source ------
-// THREE DIFFERENT SUMS, and only one of them is a five-observation total. The
-// row label changes with the mode so the dashboard can never call something a
-// five-day flow when it is not one.
-//
-//   ETF LAST 5 OBS    the last five context bars that actually carried a figure.
-//                     Needs the na-gated contract. Weekends and holidays are
-//                     simply absent, and two consecutive sessions reporting the
-//                     SAME number still count twice, because the gate is the na
-//                     and not the value.
-//   ETF 5 CAL-DAY     one sample per calendar day. If the plot forward-fills, a
-//                     Friday figure is re-counted on Saturday and Sunday. That
-//                     is a documented defect of the source shape, not of the
-//                     arithmetic, and it is why the label says CAL-DAY.
-//   ETF 30-BAR SUM    thirty 4H increments.
-//
-// Treating a missing increment as zero is correct in the increment branch and
-// only there: a bar with no increment genuinely contributed zero flow.
-//
-// All three are bounded by TIME. The increment sum takes the samples of the last
-// five days, the calendar sum takes the samples exactly 0, 1, 2, 3 and 4 days
-// back and is na if one of them does not exist, and the observation sum looks no
-// further than ETF_MAXBACK context bars of time.
-etfNowT = bufAt(bT, 0)
-float etfIncr5 = 0.0
-for i = 0 to BARS_PER_DAY * 5 - 1
-    v = bufAt(bEtfIn, i)
-    age = etfNowT - bufAt(bT, i)
-    etfIncr5 += na(v) or na(age) or age >= 5 * DAY_MS ? 0.0 : v
-float etfDaily5 = 0.0
-for k = 0 to 4
-    etfDaily5 += bufAtTime(bEtfIn, bT, etfNowT - k * DAY_MS, BARS_PER_DAY * 4 + 1)
-etfObs5   = etfNaGated ? sumLastValid(bEtfIn, bT, 5, ETF_MAXBACK) : na
-etf5dRaw  = etfNaGated ? etfObs5 : etfDailyMode ? etfDaily5 : etfIncr5
-etfRowLbl = etfNaGated ? "ETF LAST 5 OBS" : etfDailyMode ? "ETF 5 CAL-DAY" : "ETF 30-BAR SUM"
-// Only the na-gated shape can tell a new observation from a repeat, so only it
-// can keep repeats out of the normalisation window.
-etfSample = etfNaGated ? (na(etfCtx) ? na : etf5dRaw) : etf5dRaw
-
-if newCtx
-    bufPush(bEtf5, etfOn ? etf5dRaw : na, BUF_CAP)
-    bufPush(bEtfS, etfOn ? etfSample : na, BUF_CAP)
 
 // ----------------------------------------------------------- 8. features ----
 atrPct    = refOK and not na(rC) and rC > 0 and not na(atr14) ? atr14 / rC : na
-volPct    = refOK ? volPctClean : na
+volPct    = refOK ? volPctRaw : na
 px24      = refOK ? px24Raw : na
 // Trend measured as distance from the confirmed daily 200MA in ATR units, so the
 // hysteresis threshold means the same thing in 2020 and in 2026.
@@ -1031,9 +799,12 @@ rvolSpot = spotOK and refOK ? rvolSpotU : na
 rvolPerp = refOK ? rvolPerpRaw : na
 partOK   = spotOK and refOK and partOKRaw
 partRaw  = partOK ? partRawU : na
-fundRaw  = fundOK ? fundCtx : na
-etf5d    = etfOK ? etf5dRaw : na
-liqBal   = liqBalOK ? liqBalU : na
+// Where the last closed 4H price sits in the 30-day range: 0% is its low, 100% its
+// high; that close is inside the range, so it cannot leave 0-100%. A description of
+// the past month, not a level to trade.
+rngHi    = refOK ? rangeHi : na
+rngLo    = refOK ? rangeLo : na
+rngPos   = rngHi > rngLo ? (rC - rngLo) / (rngHi - rngLo) * 100 : na
 
 // --------------------------------------- 9. normalisation: percentile and z ---
 // Same window for both, so the rank and the σ always describe the same history.
@@ -1044,50 +815,6 @@ liqBal   = liqBalOK ? liqBalU : na
 [partZU, partPU, partN] = validNorm(partRawU,        bPart, bT, Z_WIN, MIN_SAMP)
 [rvSpZU, rvSpPU, rvSpN] = validNorm(rvolSpotU,       bRvSp, bT, Z_WIN, MIN_SAMP)
 [rvPpZU, rvPpPU, rvPpN] = validNorm(rvolPerpRaw,     bRvPp, bT, Z_WIN, MIN_SAMP)
-
-// The four adapter windows are only walked when their adapter is on. validNorm
-// holds no state and calls no ta.* function, so a conditional call is safe here
-// — which is NOT true of anything else in this file, and is the only reason the
-// gate is allowed.
-float fundZU = na
-float fundPU = na
-float etfZU  = na
-float etfPU  = na
-float liqLZU = na
-float liqLPU = na
-float liqSZU = na
-float liqSPU = na
-float liqBZU = na
-float liqBPU = na
-int   fundN  = 0
-int   etfN   = 0
-int   liqLN  = 0
-int   liqSN  = 0
-ETF_MIN = etfNaGated ? 10 : MIN_SAMP
-if fundingOn
-    [z, p, n] = validNorm(fundCtx, bFund, bT, Z_WIN, MIN_SAMP)
-    fundZU := z
-    fundPU := p
-    fundN  := n
-if etfOn
-    [z, p, n] = validNorm(etf5dRaw, bEtfS, bT, Z_WIN, ETF_MIN)
-    etfZU := z
-    etfPU := p
-    etfN  := n
-if liqLOn
-    [z, p, n] = validNorm(liqLCtx, bLiqL, bT, Z_WIN, MIN_SAMP)
-    liqLZU := z
-    liqLPU := p
-    liqLN  := n
-if liqSOn
-    [z, p, n] = validNorm(liqSCtx, bLiqS, bT, Z_WIN, MIN_SAMP)
-    liqSZU := z
-    liqSPU := p
-    liqSN  := n
-if liqLOn and liqSOn
-    [z, p, n] = validNorm(liqBalU, bLiqB, bT, Z_WIN, MIN_SAMP)
-    liqBZU := z
-    liqBPU := p
 
 // OI 24H takes EMA(2) on its z before the ladder. It was the only candidate that
 // cleared every gate in the stability audit: label run 2 -> 3 bars, 100%
@@ -1136,16 +863,6 @@ rvolSpotZ = not na(rvolSpot) ? rvSpZU : na
 rvolSpotP = not na(rvolSpot) ? rvSpPU : na
 rvolPerpZ = not na(rvolPerp) ? rvPpZU : na
 rvolPerpP = not na(rvolPerp) ? rvPpPU : na
-fundZ  = fundOK ? fundZU : na
-fundP  = fundOK ? fundPU : na
-etfZ   = etfOK ? etfZU : na
-etfP   = etfOK ? etfPU : na
-liqLZ  = liqLOK ? liqLZU : na
-liqLP  = liqLOK ? liqLPU : na
-liqSZ  = liqSOK ? liqSZU : na
-liqSP  = liqSOK ? liqSPU : na
-liqBZ  = liqBalOK ? liqBZU : na
-liqBP  = liqBalOK ? liqBPU : na
 
 // ============================= 10. REGIME / IMPULSE / CONTEXT ================
 // Not every measurement deserves the same product shape. A stability audit
@@ -1157,7 +874,6 @@ liqBP  = liqBalOK ? liqBPU : na
 //            destroying the extremes it exists to report — so it is reported as
 //            an instantaneous spike. Zero latency, no state to flicker, nothing
 //            claimed to persist, and it never appears as a regime transition.
-//   CONTEXT  slow external feeds
 //
 // Every ladder call must run unconditionally on every bar: a skipped call leaves
 // that call site's `var` permanently out of step. They advance only when `step`
@@ -1239,18 +955,6 @@ imp(z, e1, e2) =>
 [trSt,    trPrev,    trHas]   = sch(trendDist, TR_ENTER, TR_EXIT, newCtx)
 [oi24Lvl, oi24PrevL, oi24Has] = mag(oiZ24s, OI_ENTER, OI_EXIT, OI_XENTER, OI_XEXIT, newCtx)
 
-// --- CONTEXT --- slow feeds; daily by nature, so not flicker-prone.
-[fdLvl, fdPrevL, fdHas] = mag(fundZ, FUND_ENTER, FUND_EXIT, FUND_XENTER, FUND_XEXIT, newCtx)
-[etLvl, etPrevL, etHas] = mag(etfZ, ETF_ENTER, ETF_EXIT, ETF_XENTER, ETF_XEXIT, newCtx)
-// Liquidation volume has a floor at zero, so only the upper tail is an event. A
-// below-average liquidation bar is not "unusually few liquidations", it is a
-// quiet market, and this panel has nothing to say about it. The ladder is given
-// 0 there: |z| would hold a spike through a quiet bar and announce it again on
-// the next reading over the exit threshold.
-upper(z) => na(z) ? na : math.max(z, 0.0)
-[lqLLvl, lqLPrevL, lqLHas] = mag(upper(liqLZ), LIQ_ENTER, LIQ_EXIT, LIQ_XENTER, LIQ_XEXIT, newCtx)
-[lqSLvl, lqSPrevL, lqSHas] = mag(upper(liqSZ), LIQ_ENTER, LIQ_EXIT, LIQ_XENTER, LIQ_XEXIT, newCtx)
-
 // --- IMPULSE --- fired from the RAW z, deliberately: the point of an impulse is
 // that it is reported the moment it happens.
 oi4Lvl = oiOK ? imp(oiZ4, OI_ENTER, OI_XENTER) : 0
@@ -1262,14 +966,10 @@ rpLvl  = imp(rvolPerpZ, RVOL_ENTER, RVOL_ENTER * 1.8)
 // ------------------------------------ 11. directions, from the RAW value ----
 // The correctness rule in code. Every direction word below is a function of a
 // raw measurement's sign and of nothing else. The invariants EXPANSION =>
-// oiChg24h > 0, INFLOW => etf5d > 0, LONG FUNDING => funding > 0, POSITIVE
-// PREMIUM => premium > 0 are asserted over every bar in the test suite.
+// oiChg24h > 0 and POSITIVE PREMIUM => premium > 0 are asserted over every bar in the test suite.
 oi24Dir = dirOf(oiChg24h)
 oi4Dir  = dirOf(oiChg4h)
 pmDir   = dirOf(premium)
-fdDir   = dirOf(fundRaw)
-etDir   = dirOf(etf5d)
-lqBDir  = dirOf(liqBal)
 // Participation is a RELATIVE measure: "surge" means unusual versus its own
 // history, which is a statement about the z and not about the raw ratio. Its
 // direction word therefore comes from the z sign, and the words say "RELATIVE"
@@ -1288,27 +988,18 @@ oi24St = oi24Lvl * oi24Dir
 // clock. Bar history would mean the previous CHART bar, which on a 5m chart is
 // the same 4H bar and would report every transition as "nothing changed".
 var int oi24DirP = 0
-var int fdDirP   = 0
-var int etDirP   = 0
 oi24DirPrev = oi24DirP
-fdDirPrev   = fdDirP
-etDirPrev   = etDirP
 // Intensity of each impulse on the last context bar that had a reading, for the
 // "fired this bar only" event gate.
 var int oi4LvlP = 0
 var int pmLvlP  = 0
 var int ptLvlP  = 0
-var int lqLLvlP = 0
-var int lqSLvlP = 0
 oi4Fired = oi4Lvl != 0 and oi4LvlP == 0
 pmFired  = pmLvl  != 0 and pmLvlP  == 0
 ptFired  = ptLvl  != 0 and ptLvlP  == 0
-lqLFired = lqLLvl != 0 and lqLLvlP == 0
-lqSFired = lqSLvl != 0 and lqSLvlP == 0
 
 // ------------------------------------------------------ 12. state labels ----
 intWord(lvl)  => lvl >= 2 ? "EXTREME" : lvl == 1 ? "UNUSUAL" : "NORMAL"
-fundWord(lvl) => lvl >= 2 ? "EXTREME" : lvl == 1 ? "ELEVATED" : "NORMAL"
 
 // Every phrase takes the two axes SEPARATELY — intensity from the ladder,
 // direction from the raw sign. Keeping them as two arguments rather than one
@@ -1316,37 +1007,22 @@ fundWord(lvl) => lvl >= 2 ? "EXTREME" : lvl == 1 ? "ELEVATED" : "NORMAL"
 // silently collapsing an engaged measure back to "NORMAL".
 oiPhrase(lvl, dir) =>
     lvl == 0 ? "NORMAL" : intWord(lvl) + (dir > 0 ? " EXPANSION" : dir < 0 ? " REDUCTION" : " FLAT")
-fundPhrase(lvl, dir) =>
-    lvl == 0 ? "NORMAL" : fundWord(lvl) + (dir > 0 ? " LONG FUNDING" : dir < 0 ? " SHORT FUNDING" : " FLAT FUNDING")
-etfPhrase(lvl, dir) =>
-    lvl == 0 ? "NORMAL" : intWord(lvl) + (dir > 0 ? " INFLOW" : dir < 0 ? " OUTFLOW" : " FLAT")
 premPhrase(lvl, dir) =>
     lvl == 0 ? "NORMAL" : intWord(lvl) + (dir > 0 ? " POSITIVE PREMIUM" : dir < 0 ? " NEGATIVE PREMIUM" : " FLAT PREMIUM")
 partPhrase(lvl, dir) =>
     lvl == 0 or dir == 0 ? "NORMAL RELATIVE ACTIVITY" : (lvl >= 2 ? "EXTREME " : "") + (dir > 0 ? "RELATIVE SPOT SURGE" : "RELATIVE PERP SURGE")
 rvolPhrase(lvl, dir) =>
     lvl == 0 or dir == 0 ? "NORMAL" : intWord(lvl) + (dir > 0 ? " HIGH VOLUME" : " LOW VOLUME")
-liqPhrase(lvl, side) =>
-    lvl == 0 ? "NORMAL" : (lvl >= 2 ? "EXTREME " : "") + side + " LIQUIDATION SPIKE"
 // Trend: the raw value is itself the deviation, so sign(state) equals sign(raw)
 // by construction. The words stay descriptive — where price sits relative to a
 // moving average, not what that implies.
 trendPhrase(st) =>
     st > 0 ? "ABOVE 200D" : st < 0 ? "BELOW 200D" : "NEAR 200D"
 
-// TWO VOCABULARIES, because two different things are being measured.
-//
-// statWord / statWordD describe a TIMESTAMP-VERIFIED feed. The symbol returns
-// its own bar time, so the lag is measured and FRESH means fresh.
-statWord(s)  => s == 4 ? "FRESH" : s == 3 ? "1 BAR OLD" : s == 2 ? "STALE" : s == 1 ? "MISCONFIGURED" : "UNAVAILABLE"
-statWordD(s) => s == 4 ? "FRESH" : s == 3 ? "OLD" : s == 2 ? "STALE" : s == 1 ? "MISCONFIGURED" : "UNAVAILABLE"
-// adaptWord describes an input.source() adapter, which has no upstream timestamp
-// at all. The only observable is whether the number moved, so these words report
-// UPDATE ACTIVITY and deliberately never say "fresh". A live feed repeating a
-// legitimate value reads LIKELY STALE too, and that is a false positive the
-// vocabulary is built to admit rather than hide.
-adaptWord(s) => s == 4 ? "ACTIVE" : s == 3 ? "UNCHANGED 1 BAR" : s == 2 ? "LIKELY STALE" : s == 1 ? "MISCONFIGURED" : "UNAVAILABLE"
-
+// Every feed returns its own bar time, so the lag is measured and FRESH means
+// fresh.
+statWord(s)  => s == 4 ? "FRESH" : s == 3 ? "1 BAR OLD" : s == 2 ? "STALE" : "UNAVAILABLE"
+statWordD(s) => s == 4 ? "FRESH" : s == 3 ? "OLD" : s == 2 ? "STALE" : "UNAVAILABLE"
 // THREE ROLES, NEVER MIXED — the reading order of every measure row is
 //   RAW VALUE   what happened, and the direction word. Nothing else decides it.
 //   Z-SCORE     state intensity, through the hysteresis ladder.
@@ -1388,26 +1064,14 @@ rsWhy    = noRead(spotWhy, spotSync, rvolSpot, rvolSpotZ, rvSpN, MIN_SAMP)
 rpWhy    = noRead(refWhy, true, rvolPerp, rvolPerpZ, rvPpN, MIN_SAMP)
 trendWhy = dailyWhy != "" ? dailyWhy : refWhy != "" ? refWhy : na(trendDist) ? "INSUFFICIENT SAMPLE" : ""
 volWhy   = refWhy != "" ? refWhy : na(volPct) ? "INSUFFICIENT SAMPLE" : ""
-// An adapter keeps its own activity word while it is not usable; once it is, a
-// missing z is a short or flat window like any other.
-fundWhy  = not fundOK ? adaptWord(fdStat) : noRead("", true, fundRaw, fundZ, fundN, MIN_SAMP)
-etfWhy   = not etfOK ? adaptWord(etStat) : noRead("", true, etf5d, etfZ, etfN, ETF_MIN)
-liqLWhy  = not liqLOK ? adaptWord(lLStat) : noRead("", true, liqLCtx, liqLZ, liqLN, MIN_SAMP)
-liqSWhy  = not liqSOK ? adaptWord(lSStat) : noRead("", true, liqSCtx, liqSZ, liqSN, MIN_SAMP)
-
 trendLbl = trendWhy != "" ? trendWhy : trendPhrase(trSt)
 volLbl   = volWhy != "" ? volWhy : volPct > 80 ? "HIGH" : volPct > 55 ? "ELEVATED" : volPct < 20 ? "COMPRESSED" : "NORMAL"
 oi24Lbl  = oi24Why != "" ? oi24Why : oiPhrase(oi24Lvl, oi24Dir) + SIG
 oi4Lbl   = oi4Why != "" ? oi4Why : oiPhrase(oi4Lvl, oi4Dir) + SIG
-fundLbl  = fundWhy != "" ? fundWhy : fundPhrase(fdLvl, fdDir) + SIG
 premLbl  = premWhy != "" ? premWhy : premPhrase(pmLvl, pmDir) + SIG
 partLbl  = partWhy != "" ? partWhy : partPhrase(ptLvl, ptDir) + SIG
 rsLbl    = rsWhy != "" ? rsWhy : rvolPhrase(rsLvl, rsDir) + SIG
 rpLbl    = rpWhy != "" ? rpWhy : rvolPhrase(rpLvl, rpDir) + SIG
-etfLbl   = etfWhy != "" ? etfWhy : etfPhrase(etLvl, etDir) + SIG
-liqLLbl  = liqLWhy != "" ? liqLWhy : liqPhrase(lqLLvl, "LONG") + SIG
-liqSLbl  = liqSWhy != "" ? liqSWhy : liqPhrase(lqSLvl, "SHORT") + SIG
-liqBLbl  = not liqOK ? "DATA UNAVAILABLE" : not pairedOn ? "DATA INCOMPARABLE" : lqBDir > 0 ? "MORE LONG LIQUIDATIONS" : lqBDir < 0 ? "MORE SHORT LIQUIDATIONS" : "BALANCED"
 
 // -------------------------------- 13. Decision vocabulary (display only) ----
 // PLAIN ENGLISH FOR THE DECISION PANEL, AND NOTHING ELSE.
@@ -1419,7 +1083,7 @@ liqBLbl  = not liqOK ? "DATA UNAVAILABLE" : not pairedOn ? "DATA INCOMPARABLE" :
 //
 // A reader should not have to know what a Schmitt trigger, a σ ladder, an
 // impulse or a percentile disagreement is in order to use this panel. Those
-// words are correct, and they belong in Detailed and Debug.
+// words are correct, and they belong in Market detail and Diagnostics.
 
 // --- MARKET, in two words ---
 // A deterministic sum of two price-derived states already computed above: where
@@ -1435,7 +1099,7 @@ trendScore = (trSt > 0 ? 1 : trSt < 0 ? -1 : 0) + (na(dMom12w) ? 0 : dMom12w > 0
 kNoWord(why) => why == "INSUFFICIENT SAMPLE" or why == "NO VARIATION" ? "Not enough history" : "No data"
 kTrendWord = trendWhy != "" ? kNoWord(trendWhy) : na(dMom12w) ? "Not enough history" : trendScore >= 2 ? "Strong uptrend" : trendScore == 1 ? "Uptrend" : trendScore == 0 ? "Neutral" : trendScore == -1 ? "Downtrend" : "Strong downtrend"
 
-kVolWord = volWhy != "" ? kNoWord(volWhy) : volPct > 80 ? "High" : volPct > 55 ? "Elevated" : volPct < 20 ? "Low" : "Normal"
+kVolWord = volWhy == "INSUFFICIENT SAMPLE" ? "Cannot compute" : volWhy != "" ? kNoWord(volWhy) : volPct > 80 ? "High" : volPct > 55 ? "Elevated" : volPct < 20 ? "Low" : "Normal"
 
 // --- POSITIONING, from the OI 24H ladder ---
 // NORMAL covers the whole unengaged band. There is no separate "OI building"
@@ -1456,12 +1120,9 @@ kPosNum   = na(oiChg24h) ? "" : "OI " + pctS(oiChg24h) + " / 24H"
 // because nothing in this repository's audited history supports saying it.
 sInt(lvl)        => lvl >= 2 ? "Extreme" : "Unusual"
 sOi(lvl, dir, w) => sInt(lvl) + " open interest " + (dir > 0 ? "increase" : dir < 0 ? "reduction" : "move") + " over the last " + w + "."
-sFund(lvl, dir)  => "Funding is " + (lvl >= 2 ? "extremely " : "unusually ") + (dir > 0 ? "positive — longs are paying shorts." : dir < 0 ? "negative — shorts are paying longs." : "flat.")
 sPrem(lvl, dir)  => "Perpetual is trading at " + (lvl >= 2 ? "an extreme " : "an unusual ") + (dir > 0 ? "premium to spot." : dir < 0 ? "discount to spot." : "level against spot.")
 sPart(dir)       => (dir > 0 ? "Spot" : "Perpetual") + " activity spike relative to the other venue."
 sRvol(dir, w)    => w + " volume is unusually " + (dir > 0 ? "high" : "low") + " for this time of day."
-sLiq(side)       => "Large " + side + "-liquidation spike detected."
-sEtf(lvl, dir)   => sInt(lvl) + " ETF net " + (dir > 0 ? "inflow." : dir < 0 ? "outflow." : "flow.")
 
 // =========================================================== 14. anomalies ===
 // A measurement is anomalous when its intensity ladder is engaged. Ranked by
@@ -1478,13 +1139,12 @@ var array<float>  aPct  = array.new_float(0)
 //
 // Attention priority is a READABILITY ordering, not a significance claim. It
 // says that when several things are unusual at once and there is room for one
-// line, a broken feed outranks an extreme funding rate which outranks a volume
-// blip. It does not say that any of them predicts anything, and it is not the
+// line, a broken feed outranks an extreme open-interest move which outranks a
+// volume blip. It does not say that any of them predicts anything, and it is not the
 // ordering CURRENT ANOMALIES uses — that one is percentile extremeness, which is
 // a property of the data rather than of the reader.
-//   1 core data failure  2 extreme/unusual OI   3 funding   4 premium
-//   5 liquidation spike  6 trend transition     7 ETF
-//   8 participation / RVOL
+//   1 core data failure  2 extreme/unusual OI   4 premium
+//   6 trend transition   8 participation / RVOL
 var array<string> aSent = array.new_string(0)
 var array<float>  aPrio = array.new_float(0)
 array.clear(aName)
@@ -1494,9 +1154,9 @@ array.clear(aPct)
 array.clear(aSent)
 array.clear(aPrio)
 
-addAnom(name, prio, sentence, engaged, phrase, p, z) =>
+addAnom(name, prio, sentence, engaged, p, z) =>
     if engaged and not na(z)
-        array.push(aName, name + " " + phrase)
+        array.push(aName, name)
         array.push(aExt, na(p) ? 50.0 + math.min(math.abs(z) * 10.0, 49.0) : extOf(p))
         array.push(aZ, z)
         array.push(aPct, na(p) ? na : p)
@@ -1509,16 +1169,12 @@ addAnom(name, prio, sentence, engaged, phrase, p, z) =>
 // now", and an instantaneous spike is unusual right now. The distinction lives
 // in WHAT CHANGED, which reports regime transitions only. A trailing * marks an
 // IMPULSE: this bar, not a regime.
-addAnom("OI 24H",      2, sOi(oi24Lvl, oi24Dir, "24 hours"), oi24Lvl != 0, oiPhrase(oi24Lvl, oi24Dir), oiP24,  oiZ24)
-addAnom("OI 4H *",     2, sOi(oi4Lvl, oi4Dir, "4 hours"),    oi4Lvl != 0,  oiPhrase(oi4Lvl, oi4Dir),   oiP4,   oiZ4)
-addAnom("FUNDING",     3, sFund(fdLvl, fdDir),               fdLvl != 0,   fundPhrase(fdLvl, fdDir),   fundP,  fundZ)
-addAnom("PREMIUM *",   4, sPrem(pmLvl, pmDir),               pmLvl != 0,   premPhrase(pmLvl, pmDir),   premP,  premZ)
-addAnom("PARTICIP *",  8, sPart(ptDir),                      ptLvl != 0,   partPhrase(ptLvl, ptDir),   partP,  partZ)
-addAnom("SPOT RVOL *", 8, sRvol(rsDir, "Spot"),              rsLvl != 0,   rvolPhrase(rsLvl, rsDir),   rvolSpotP, rvolSpotZ)
-addAnom("PERP RVOL *", 8, sRvol(rpDir, "Perpetual"),         rpLvl != 0,   rvolPhrase(rpLvl, rpDir),   rvolPerpP, rvolPerpZ)
-addAnom("LONG LIQ *",  5, sLiq("long"),                      lqLLvl != 0,  liqPhrase(lqLLvl, "LONG"),  liqLP, liqLZ)
-addAnom("SHORT LIQ *", 5, sLiq("short"),                     lqSLvl != 0,  liqPhrase(lqSLvl, "SHORT"), liqSP, liqSZ)
-addAnom(etfRowLbl,     7, sEtf(etLvl, etDir),                etLvl != 0,   etfPhrase(etLvl, etDir),    etfP,   etfZ)
+addAnom("OI 24H",      2, sOi(oi24Lvl, oi24Dir, "24 hours"), oi24Lvl != 0, oiP24,  oiZ24)
+addAnom("OI 4H *",     2, sOi(oi4Lvl, oi4Dir, "4 hours"),    oi4Lvl != 0,  oiP4,   oiZ4)
+addAnom("PREMIUM *",   4, sPrem(pmLvl, pmDir),               pmLvl != 0,   premP,  premZ)
+addAnom("PARTICIP *",  8, sPart(ptDir),                      ptLvl != 0,   partP,  partZ)
+addAnom("SPOT RVOL *", 8, sRvol(rsDir, "Spot"),              rsLvl != 0,   rvolSpotP, rvolSpotZ)
+addAnom("PERP RVOL *", 8, sRvol(rpDir, "Perpetual"),         rpLvl != 0,   rvolPerpP, rvolPerpZ)
 
 anomCount = array.size(aName)
 
@@ -1531,19 +1187,12 @@ anomCount = array.size(aName)
 mechOK  = refOK and oiOK and oiSync and not na(px24) and not na(oiChg24h)
 mechPx  = dirOf(px24)
 mechOi  = dirOf(oiChg24h)
-mechLbl = not mechOK ? "INSUFFICIENT DATA" : mechPx == 0 or mechOi == 0 ? "FLAT" : mechPx > 0 and mechOi > 0 ? "PRICE UP + POSITION BUILD" : mechPx > 0 and mechOi < 0 ? "PRICE UP + POSITION REDUCTION" : mechPx < 0 and mechOi > 0 ? "PRICE DOWN + POSITION BUILD" : "PRICE DOWN + POSITION REDUCTION"
-// The same fact as mechLbl, written as English. Both are pure description — what
-// price did, what open interest did — and neither says whether that is good or
-// bad, because the audit found no direction-consistent edge in any of the four
-// combinations.
-mechSent = not mechOK or mechPx == 0 or mechOi == 0 ? "" : (mechPx > 0 ? "Price rose" : "Price fell") + " while open interest " + (mechOi > 0 ? "rose" : "fell") + ". Positions were " + (mechOi > 0 ? "added to" : "reduced") + " during the " + (mechPx > 0 ? "rise" : "fall") + "."
-
-// Attached description, never converted into an implication.
-mechNote = (fundOK ? "funding " + (fdDir > 0 ? "positive" : fdDir < 0 ? "negative" : "flat") + (fdLvl > 0 ? " (" + str.lower(fundWord(fdLvl)) + ")" : "") : "funding n/a") + " · " + (premWhy != "" ? "premium n/a" : "premium " + (pmDir > 0 ? "positive" : pmDir < 0 ? "negative" : "flat") + (pmLvl > 0 ? " (" + str.lower(intWord(pmLvl)) + ")" : "")) + " · " + (rpWhy != "" ? "perp RVOL n/a" : "perp RVOL " + (rpLvl > 0 and rpDir > 0 ? "high" : rpLvl > 0 and rpDir < 0 ? "low" : "normal"))
+// Shown beside the price change, so without a pair it names the half that is missing.
+mechLbl = not mechOK ? "NO OI: " + oi24WhyZ : mechPx == 0 or mechOi == 0 ? "FLAT" : mechPx > 0 and mechOi > 0 ? "PRICE UP + POSITION BUILD" : mechPx > 0 and mechOi < 0 ? "PRICE UP + POSITION REDUCTION" : mechPx < 0 and mechOi > 0 ? "PRICE DOWN + POSITION BUILD" : "PRICE DOWN + POSITION REDUCTION"
 
 // ======================================================= 16. what changed ====
 // Compared with the last CONFIRMED context bar, so a forming bar shows a
-// provisional diff rather than silently overwriting history. REGIME and CONTEXT
+// provisional diff rather than silently overwriting history. REGIMES
 // only: an impulse has no previous state to have changed from, and listing one
 // here would report noise as a transition.
 // A transition is a change in the PAIR, so a direction flip at an unchanged
@@ -1557,17 +1206,15 @@ chKind(lvl, dir, pLvl, pDir) =>
 
 // Judged only on a context bar that has a reading, against the last one that
 // had one (see the ladders). Every event, WHAT CHANGED line and WATCH sentence
-// about a regime reads these four and nothing else.
+// about a regime reads these two and nothing else.
 kTr = trHas ? chKind(math.abs(trSt), trSt, math.abs(trPrev), trPrev) : 0
 kOi = oi24Has ? chKind(oi24Lvl, oi24Dir, oi24PrevL, oi24DirPrev) : 0
-kFd = fdHas ? chKind(fdLvl, fdDir, fdPrevL, fdDirPrev) : 0
-kEt = etHas ? chKind(etLvl, etDir, etPrevL, etDirPrev) : 0
 
-chNew = (kTr == 1 ? "  Trend entered " + str.lower(trendPhrase(trSt)) + "\n" : "") + (kOi == 1 ? "  OI 24H entered " + str.lower(oiPhrase(oi24Lvl, oi24Dir)) + "\n" : "") + (kFd == 1 ? "  Funding entered " + str.lower(fundPhrase(fdLvl, fdDir)) + "\n" : "") + (kEt == 1 ? "  ETF entered " + str.lower(etfPhrase(etLvl, etDir)) + "\n" : "")
-chNorm = (kTr == 2 ? "  Trend returned to near the 200D\n" : "") + (kOi == 2 ? "  OI 24H returned to normal\n" : "") + (kFd == 2 ? "  Funding returned to normal\n" : "") + (kEt == 2 ? "  ETF returned to normal\n" : "")
-chChg = (kTr == 3 ? "  Trend " + str.lower(trendPhrase(trPrev)) + " → " + str.lower(trendPhrase(trSt)) + "\n" : "") + (kOi == 3 ? "  OI 24H " + str.lower(oiPhrase(oi24PrevL, oi24DirPrev)) + " → " + str.lower(oiPhrase(oi24Lvl, oi24Dir)) + "\n" : "") + (kFd == 3 ? "  Funding " + str.lower(fundPhrase(fdPrevL, fdDirPrev)) + " → " + str.lower(fundPhrase(fdLvl, fdDir)) + "\n" : "") + (kEt == 3 ? "  ETF " + str.lower(etfPhrase(etPrevL, etDirPrev)) + " → " + str.lower(etfPhrase(etLvl, etDir)) + "\n" : "")
+// Each line says for itself whether the state is new, over or different.
+chTr = kTr == 1 ? "Trend entered " + str.lower(trendPhrase(trSt)) : kTr == 2 ? "Trend returned to near the 200D" : kTr == 3 ? "Trend " + str.lower(trendPhrase(trPrev)) + " → " + str.lower(trendPhrase(trSt)) : ""
+chOi = kOi == 1 ? "OI 24H entered " + str.lower(oiPhrase(oi24Lvl, oi24Dir)) : kOi == 2 ? "OI 24H returned to normal" : kOi == 3 ? "OI 24H " + str.lower(oiPhrase(oi24PrevL, oi24DirPrev)) + " → " + str.lower(oiPhrase(oi24Lvl, oi24Dir)) : ""
 
-changes = (str.length(chNew) > 0 ? "NEW:\n" + chNew : "") + (str.length(chNorm) > 0 ? "NORMALIZED:\n" + chNorm : "") + (str.length(chChg) > 0 ? "CHANGED:\n" + chChg : "")
+changes = chTr + (chTr != "" and chOi != "" ? " · " : "") + chOi
 changed = str.length(changes) > 0
 
 // ================================= 17. recent events, alerts, and both =======
@@ -1623,30 +1270,25 @@ pushEvent(txt) =>
 // a bar's last update is not documented, so nothing here relies on it.
 TS_DOWN = "data became STALE"
 TS_UP   = "data available again"
-AD_DOWN = "stopped updating (LIKELY STALE)"
-AD_UP   = "started updating again"
 barFail = array.new_string(0)
 barRest = array.new_string(0)
 fire(txt) =>
-    if str.contains(txt, TS_DOWN) or str.contains(txt, AD_DOWN)
+    if str.contains(txt, TS_DOWN)
         array.push(barFail, txt)
     else
         array.push(barRest, txt)
     pushEvent(txt)
 
 // Feed status transitions. One call site each, unconditional, per-call-site var.
-// `down` and `up` are passed in so a timestamp-verified feed can say STALE while
-// an adapter says only that it stopped updating. The alert must not claim to
-// know more than the measurement does.
-statusEvent(name, st, confirmed, down, up) =>
+statusEvent(name, st, confirmed) =>
     var int prev = -1
     string msg = ""
     if confirmed
         if prev >= 0
             if st == 2 and prev != 2
-                msg := name + " " + down
+                msg := name + " " + TS_DOWN
             else if st >= 3 and prev < 3
-                msg := name + " " + up
+                msg := name + " " + TS_UP
         prev := st
     msg
 
@@ -1654,13 +1296,9 @@ statusEvent(name, st, confirmed, down, up) =>
 // the first chart bar of the new 4H period. One 4H bar produces at most one
 // event of each kind.
 conf = newCtx and barstate.isconfirmed
-seRef  = statusEvent("Reference", refStat, conf, TS_DOWN, TS_UP)
-seSpot = statusEvent("Spot", spotStat, conf, TS_DOWN, TS_UP)
-seOi   = statusEvent("Open interest", oiStat, conf, TS_DOWN, TS_UP)
-seFd   = statusEvent("Funding adapter", fdStat, conf, AD_DOWN, AD_UP)
-seEt   = statusEvent("ETF adapter", etStat, conf, AD_DOWN, AD_UP)
-seLl   = statusEvent("Long liquidation adapter", lLStat, conf, AD_DOWN, AD_UP)
-seLs   = statusEvent("Short liquidation adapter", lSStat, conf, AD_DOWN, AD_UP)
+seRef  = statusEvent("Reference", refStat, conf)
+seSpot = statusEvent("Spot", spotStat, conf)
+seOi   = statusEvent("Open interest", oiStat, conf)
 
 if conf
     // --- regime and context transitions ---
@@ -1668,14 +1306,6 @@ if conf
         fire("OI 24H " + str.lower(oiPhrase(oi24Lvl, oi24Dir)) + " " + pRank(oiP24) + " (" + pctS(oiChg24h) + ")")
     if kOi == 2
         fire("OI 24H returned to normal")
-    if kFd != 0 and fdLvl != 0
-        fire("Funding " + str.lower(fundPhrase(fdLvl, fdDir)) + " " + pRank(fundP))
-    // One line per ETF change, not two: a direction flip already says what the
-    // new state is, so the generic "entered" line would only repeat it.
-    if kEt == 3
-        fire(etfRowLbl + " " + str.lower(etfPhrase(etPrevL, etDirPrev)) + " → " + str.lower(etfPhrase(etLvl, etDir)) + " " + pRank(etfP))
-    else if kEt != 0 and etLvl != 0
-        fire(etfRowLbl + " " + str.lower(etfPhrase(etLvl, etDir)) + " " + pRank(etfP))
     if kTr != 0
         fire("Slow trend → " + str.lower(trendPhrase(trSt)) + " (" + sgn2(trendDist) + " ATR)")
     // --- impulses: this context bar only, suppressed while already spiking ---
@@ -1685,10 +1315,6 @@ if conf
         fire("Premium " + str.lower(premPhrase(pmLvl, pmDir)) + " " + pRank(premP) + " (" + pct4(premium) + ")")
     if ptFired
         fire("Participation: " + str.lower(partPhrase(ptLvl, ptDir)) + " " + pRank(partP))
-    if lqLFired
-        fire("Long liquidation spike " + pRank(liqLP))
-    if lqSFired
-        fire("Short liquidation spike " + pRank(liqSP))
     // --- data health ---
     if str.length(seRef) > 0
         fire(seRef)
@@ -1696,14 +1322,6 @@ if conf
         fire(seSpot)
     if str.length(seOi) > 0
         fire(seOi)
-    if str.length(seFd) > 0
-        fire(seFd)
-    if str.length(seEt) > 0
-        fire(seEt)
-    if str.length(seLl) > 0
-        fire(seLl)
-    if str.length(seLs) > 0
-        fire(seLs)
     barAll = array.concat(barFail, barRest)
     if array.size(barAll) > 0
         alert(array.join(barAll, " + "), alert.freq_once_per_bar_close)
@@ -1715,20 +1333,12 @@ if conf
 if newCtx
     if oi24Has
         oi24DirP := oi24Dir
-    if fdHas
-        fdDirP := fdDir
-    if etHas
-        etDirP := etDir
     if not na(oiZ4)
         oi4LvlP := oi4Lvl
     if not na(premZ)
         pmLvlP := pmLvl
     if not na(partZ)
         ptLvlP := ptLvl
-    if lqLHas
-        lqLLvlP := lqLLvl
-    if lqSHas
-        lqSLvlP := lqSLvl
 
 evCount = array.size(evTxt)
 
@@ -1740,13 +1350,13 @@ ageStr(t0) =>
 // This layer READS the event buffer and never writes it.
 //
 // Ranking order, most important first. It is a READABILITY order, not a
-// significance claim: nothing here says a funding event matters more to a
+// significance claim: nothing here says a premium event matters more to a
 // forecast than an RVOL impulse, only that when five events compete for three
 // rows, a dead feed must not be pushed off the panel by a volume blip.
-//   1 feed / data failure   2 open interest      3 funding       4 premium
-//   5 liquidation spike     6 trend transition   7 ETF   8 participation / RVOL
+//   1 feed / data failure   2 open interest   4 premium
+//   6 trend transition      8 participation / RVOL
 evPrio(t) =>
-    str.contains(t, "STALE") or str.contains(t, "data available again") or str.contains(t, "updating") ? 1 : str.startswith(t, "OI ") ? 2 : str.startswith(t, "Funding") ? 3 : str.startswith(t, "Premium") ? 4 : str.contains(t, "liquidation spike") ? 5 : str.startswith(t, "Slow trend") ? 6 : str.contains(t, "ETF") ? 7 : 8
+    str.contains(t, "STALE") or str.contains(t, "data available again") ? 1 : str.startswith(t, "OI ") ? 2 : str.startswith(t, "Premium") ? 4 : str.startswith(t, "Slow trend") ? 6 : 8
 
 // The grouping key is what a line is ABOUT. Three OI reduction lines four hours
 // apart are one ongoing reduction, and printing them as three rows spends the
@@ -1756,7 +1366,7 @@ evPrio(t) =>
 // reduction is still running.
 evKey(t) =>
     p = evPrio(t)
-    p == 2 ? "OI " + (str.contains(t, "reduction") ? "down" : str.contains(t, "expansion") ? "up" : "flat") : p == 5 ? (str.startswith(t, "Long") ? "LIQ long" : "LIQ short") : p == 1 ? "FEED " + t : str.tostring(p)
+    p == 2 ? "OI " + (str.contains(t, "reduction") ? "down" : str.contains(t, "expansion") ? "up" : "flat") : p == 1 ? "FEED " + t : str.tostring(p)
 
 // The newest line of the group, plus how long the group has been running. The
 // age shown is the OLDEST member's, so "repeated 3x over 12h" is literally true
@@ -1773,18 +1383,10 @@ coreOK  = refStat >= 3 and spotStat >= 3 and oiStat >= 3 and dailyStat >= 3
 // Usable is not the same as current. Every 4H feed on the expected bar, the
 // feeds that are combined on the same one, and the daily value not a day old.
 coreNow = coreOK and refStat == 4 and spotStat == 4 and oiStat == 4 and dailyStat == 4 and spotSync and oiSync
-nAdOn   = (fundingOn ? 1 : 0) + (etfOn ? 1 : 0) + (liqLOn ? 1 : 0) + (liqSOn ? 1 : 0)
-nAdConn = (fundOK ? 1 : 0) + (etfOK ? 1 : 0) + (liqLOK ? 1 : 0) + (liqSOK ? 1 : 0)
-
-// MISCONFIGURED is the one adapter state the user can fix in ten seconds, so it
-// gets its own heading in Detailed rather than a line in a list of complaints.
-setupTxt = (fdStat == 1 ? "  Funding source not connected\n" : "") + (etStat == 1 ? "  ETF source not connected\n" : "") + (lLStat == 1 ? "  Long liquidation source not connected\n" : "") + (lSStat == 1 ? "  Short liquidation source not connected\n" : "")
-
-issueTxt = (oiLooksNotional ? "  ⚠ Open interest feed looks USD-denominated — OI readings off\n" : "") + (refStat < 3 ? "  ⚠ Reference price " + str.lower(statWord(refStat)) + "\n" : "") + (spotStat < 3 ? "  ⚠ Spot price " + str.lower(statWord(spotStat)) + "\n" : "") + (oiStat < 3 and not oiLooksNotional ? "  ⚠ Open interest " + str.lower(statWord(oiStat)) + "\n" : "") + (dailyStat < 3 ? "  ⚠ Daily 200MA " + str.lower(dailyWhy) + "\n" : "") + (spotOK and refOK and not spotSync ? "  ⚠ Spot and reference bars carry different times — premium and participation withheld\n" : "") + (oiOK and refOK and not oiSync ? "  ⚠ Open interest and reference bars carry different times — OI readings withheld\n" : "") + (fdStat == 2 ? "  ⚠ Funding source may be stale\n" : "") + (etStat == 2 ? "  ⚠ ETF source may be stale\n" : "") + (lLStat == 2 ? "  ⚠ Long liquidation source may be stale\n" : "") + (lSStat == 2 ? "  ⚠ Short liquidation source may be stale\n" : "") + (liqLOK and liqSOK and not pairedOn ? "  ⚠ Liquidation pairing not declared — balance withheld\n" : "")
 
 // ------------------------------- 17d. WATCH (display only) ------------------
-// One line, and only when there is something to say. Chosen by attention
-// priority, not by percentile — the Decision panel has room for one thing and it
+// One line in Market detail, and only when there is something to say. Chosen by
+// attention priority, not by percentile — there is room for one sentence and it
 // should be the thing a reader would most regret not being told. When nothing is
 // unusual the row is ABSENT rather than printing "no unusual market condition",
 // which is a row spent telling the reader nothing.
@@ -1870,15 +1472,18 @@ planActive = planOn and posOpen
 // Written out rather than left to math.round_to_mintick() so it is observable
 // offline: the test runtime returns na from that built-in. An instrument that
 // reports no tick size is left unrounded — a missing tick is not a reason to
-// invent one. The 1e-9 absorbs binary noise, so a price already on the tick is
-// never pushed a whole tick further.
+// invent one. A price already on the tick must never be pushed a whole tick
+// further by binary noise, and that noise grows with the number being floored:
+// at 200,000 on a 0.01 tick p / mtick is 2e7, where one unit in the last place is
+// already 4e-9. So the allowance is relative to p / mtick, plus a small constant.
+TICK_REL = 1e-14
 mtick = syminfo.mintick
 tickOK = not na(mtick) and mtick > 0
 // Half a tick goes up, always. p / mtick lands a hair under .5 as often as on it
 // (57999.95 / 0.1 is 579999.4999…), so the same nudge as below is applied.
-rt(p)   => na(p) or not tickOK ? p : math.floor(p / mtick + 0.5 + 1e-9) * mtick
-rtDn(p) => na(p) or not tickOK ? p : math.floor(p / mtick + 1e-9) * mtick
-rtUp(p) => na(p) or not tickOK ? p : math.ceil(p / mtick - 1e-9) * mtick
+rt(p)   => na(p) or not tickOK ? p : math.floor(p / mtick * (1 + TICK_REL) + 0.5 + 1e-9) * mtick
+rtDn(p) => na(p) or not tickOK ? p : math.floor(p / mtick * (1 + TICK_REL) + 1e-9) * mtick
+rtUp(p) => na(p) or not tickOK ? p : math.ceil(p / mtick * (1 - TICK_REL) - 1e-9) * mtick
 // A stop is rounded to the side that is WORSE for the position — down for a
 // long, up for a short — so rounding can only overstate the risk, never hide it.
 rtStop(p) => isLong ? rtDn(p) : rtUp(p)
@@ -1889,7 +1494,7 @@ posPx(p) => na(p) or p <= 0 ? na : p
 // ACTIVE: it is the average price you actually filled at, used exactly as
 // typed — an average of several fills is not on the tick and rounding it would
 // move every R and every dollar on the panel.
-entryLive = not posOpen and not useManualEntry
+entryLive = not posOpen and entryIn <= 0
 entryPx   = posOpen ? posPx(fillIn) : rt(posPx(entryLive ? close : entryIn))
 
 // STOP. Manual, and never quietly derived: an ATR stop chosen for you would read
@@ -1898,7 +1503,9 @@ entryPx   = posOpen ? posPx(fillIn) : rt(posPx(entryLive ? close : entryIn))
 // position whose 1R changed every bar would have no R at all. Once the position
 // is open, stopPx is the INITIAL stop you typed and it defines R for good.
 atrStopOn = useAtrStop and not posOpen
-autoStop  = na(entryPx) ? na : entryPx - dirS * atrMult * patr
+// An ATR of zero, or none yet, is no distance: no stop, rather than one at entry.
+atrOK     = patr > 0
+autoStop  = na(entryPx) or not atrOK ? na : entryPx - dirS * atrMult * patr
 stopPx    = rtStop(posPx(atrStopOn ? autoStop : stopIn))
 
 // --- blocking conditions, each with something the user can actually do -------
@@ -1912,7 +1519,9 @@ stopPx    = rtStop(posPx(atrStopOn ? autoStop : stopIn))
 needFill = planOn and posOpen and (na(entryPx) or not (fillQtyIn > 0))
 needStop = planOn and not needFill and not na(entryPx) and na(stopPx)
 
-blkChart  = not stdChart and entryLive
+// On a non-standard chart the market price and the chart ATR are both synthetic,
+// and a size worked out from either is a real quantity from an imaginary price.
+blkChart  = not stdChart and (entryLive or atrStopOn)
 blkInstr  = not linearOK
 planFatal = planOn and (blkChart or blkInstr)
 
@@ -1931,13 +1540,7 @@ stopMoved = planOK and stopNow != stopPx
 // --- the cost model ----------------------------------------------------------
 // Costs are per-side, in basis points of the notional traded at that side's
 // price, so the exit cost at a stop and the exit cost at a target are different
-// numbers — as they are in reality.
-//
-// THE SWITCH CHANGES THE SIZE AND NOTHING ELSE. Every money figure — the result
-// at the stop, at the target, at the current price, and break-even — charges
-// the two rates whatever the switch says. It used to zero them everywhere, so
-// "net P&L" with the switch off was the gross number under a net label.
-costOn = useCost
+// numbers — as they are in reality. They are in the size and in every money figure.
 eRate  = entryBp / 10000.0
 xRate  = exitBp / 10000.0
 
@@ -1947,10 +1550,8 @@ costEntryU = planOK ? entryPx * eRate : na           // per unit, entry side
 costStopU  = planOK ? stopPx * xRate : na            // per unit, exit at the stop
 // What ONE unit loses if the stop fills at its price, costs included.
 lossPerUnit = planOK ? stopDist + costEntryU + costStopU : na
-// What sizing divides the budget by: the same, or the bare distance.
-riskPerUnit = planOK ? (costOn ? lossPerUnit : stopDist) : na
 
-riskBudget = useFixedCash ? riskCash : equity * riskPct / 100.0
+riskBudget = riskCash > 0 ? riskCash : equity * riskPct / 100.0
 
 // --- quantity ----------------------------------------------------------------
 // The exchange takes orders in steps. TradingView reports one number for it and
@@ -1960,7 +1561,7 @@ minQty    = syminfo.mincontract
 qtyStep   = qtyStepIn > 0 ? qtyStepIn : (na(minQty) or minQty <= 0 ? na : minQty)
 stepKnown = not na(qtyStep)
 
-qtyRaw = planOK ? riskBudget / riskPerUnit : na
+qtyRaw = planOK ? riskBudget / lossPerUnit : na
 qtyCap = planOK ? maxLev * equity / entryPx : na
 // The size the budget asks for, before the exchange's step is applied.
 qtyIdeal = planOK ? math.min(qtyRaw, qtyCap) : na
@@ -2010,12 +1611,12 @@ r1 = planOK ? posPx(rt(entryPx + dirS * stopDist)) : na
 r2 = planOK ? posPx(rt(entryPx + dirS * 2 * stopDist)) : na
 r3 = planOK ? posPx(rt(entryPx + dirS * 3 * stopDist)) : na
 
-tgtPx   = planOK ? posPx(rt(useCustomTgt ? tgtIn : entryPx + dirS * tgtR * stopDist)) : na
+tgtPx   = planOK ? posPx(rt(tgtIn > 0 ? tgtIn : entryPx + dirS * tgtR * stopDist)) : na
 // A target on the wrong side of entry is the same error as a stop on the wrong
 // side: withheld, not flipped — and SAID, because a target that silently
 // disappears looks like a target that was never typed.
 tgtOK    = planOK and not na(tgtPx) and (isLong ? tgtPx > entryPx : tgtPx < entryPx)
-tgtWrong = planOK and useCustomTgt and tgtIn > 0 and not tgtOK
+tgtWrong = planOK and tgtIn > 0 and not tgtOK
 tgtGrossR = tgtOK and stopDist > 0 ? math.abs(tgtPx - entryPx) / stopDist : na
 costTgtU  = tgtOK ? costEntryU + tgtPx * xRate : na
 tgtNetR   = tgtOK and stopDist > 0 ? tgtGrossR - costTgtU / stopDist : na
@@ -2024,9 +1625,13 @@ tgtPnlNet = tgtOK ? qty * (math.abs(tgtPx - entryPx) - costTgtU) : na
 // --- live tracking, mechanical -----------------------------------------------
 // Everything below is (current price - entry) expressed several ways. None of it
 // is a judgement about the trade.
-liveR        = planOK ? dirS * (close - entryPx) / stopDist : na
-livePnlGross = planOK ? qty * dirS * (close - entryPx) : na
-costNowU     = planOK ? costEntryU + close * xRate : na
+//
+// NOT ON A NON-STANDARD CHART. Its close is synthetic, so a P&L or a distance
+// measured from it would be wrong while looking exact. na here withholds them all.
+livePx       = stdChart ? close : na
+liveR        = planOK ? dirS * (livePx - entryPx) / stopDist : na
+livePnlGross = planOK ? qty * dirS * (livePx - entryPx) : na
+costNowU     = planOK ? costEntryU + livePx * xRate : na
 livePnlNet   = planOK ? livePnlGross - qty * costNowU : na
 // WHAT THE CURRENT STOP IS WORTH: estimated net P&L if it fills at its price.
 // Negative while the stop is on the losing side of the fill, positive once it
@@ -2035,15 +1640,15 @@ stopPnl      = planOK ? qty * (dirS * (stopNow - entryPx) - costEntryU - stopNow
 // SIGNED, in R, measured to the CURRENT stop. Positive: that far to go. Zero or
 // negative: price is at or through the stop, by that much. The absolute value
 // this replaced made a position 0.5R THROUGH its stop read as 0.5R away from it.
-toStopR      = planOK and stopDist > 0 ? dirS * (close - stopNow) / stopDist : na
-toTargetR    = tgtOK and stopDist > 0 ? dirS * (tgtPx - close) / stopDist : na
+toStopR      = planOK and stopDist > 0 ? dirS * (livePx - stopNow) / stopDist : na
+toTargetR    = tgtOK and stopDist > 0 ? dirS * (tgtPx - livePx) / stopDist : na
 pastStop     = planOK and toStopR <= 0
 // PLANNING: how far the market still is from where you said you would enter.
 // Signed as a raw price difference, so it makes no claim about which way is
 // favourable — that depends on your direction and you already know it.
-toEntryUsd = planOK ? close - entryPx : na
-toEntryR   = planOK and stopDist > 0 ? (close - entryPx) / stopDist : na
-toEntryPct = planOK and entryPx > 0 ? (close - entryPx) / entryPx * 100.0 : na
+toEntryUsd = planOK ? livePx - entryPx : na
+toEntryR   = planOK and stopDist > 0 ? (livePx - entryPx) / stopDist : na
+toEntryPct = planOK and entryPx > 0 ? (livePx - entryPx) / entryPx * 100.0 : na
 
 // --- margin and liquidation, optional ----------------------------------------
 // ISOLATED margin on a LINEAR contract, which is what section 18 already
@@ -2060,10 +1665,14 @@ toEntryPct = planOK and entryPx > 0 ? (close - entryPx) / entryPx * 100.0 : na
 // Each of those moves the real figure, mostly closer to entry for a large
 // position. It is an estimate for one question — is the stop reachable — and
 // the panel labels it as one.
-levOn   = planOK and useLev
+levOn   = planOK and levIn > 0
 mmr     = mmrIn / 100.0
+// The margin posted, 1/L of the notional, must exceed the maintenance requirement,
+// or the position is liquidated as it opens. The formula still returns a number
+// there, on the wrong side of entry; it is not a liquidation price.
+levBad  = levOn and levIn * mmr >= 1.0 - 1e-9
 margin  = levOn ? notional / levIn : na
-liqPx   = levOn ? posPx(isLong ? entryPx * (1.0 - 1.0 / levIn) / (1.0 - mmr) : entryPx * (1.0 + 1.0 / levIn) / (1.0 + mmr)) : na
+liqPx   = levOn and not levBad ? posPx(isLong ? entryPx * (1.0 - 1.0 / levIn) / (1.0 - mmr) : entryPx * (1.0 + 1.0 / levIn) / (1.0 + mmr)) : na
 // A stop at or beyond the liquidation price is never reached.
 liqWarn = levOn and not na(liqPx) and (isLong ? stopNow <= liqPx : stopNow >= liqPx)
 
@@ -2101,8 +1710,10 @@ liqWarn = levOn and not na(liqPx) and (isLong ? stopNow <= liqPx : stopNow >= li
 //     anyone was watching, and a wick from then is not news. A bar that opens
 //     later is judged on its whole range, gaps included.
 //
-// alStat: [0] messages sent, [1] crossings suppressed by the once-per-level latch.
-var array<int> alStat = array.new_int(2, 0)
+// alStat: [0] messages sent, [1] bars on which a level already sent was crossed
+// again. varip, like the latches: a `var` count is rolled back with the update that
+// made it, so a message sent intrabar was missing from the total.
+varip array<int> alStat = array.new_int(2, 0)
 
 // Read at ONE site so the offline suite can stand in a realtime stream.
 alRT       = barstate.isrealtime
@@ -2117,9 +1728,10 @@ stgTxt  = planActive ? "ACTIVE" : "PLANNING"
 alHead  = AL_HEAD + stgTxt + " · " + dirTxt + " · "
 
 // PLANNING watches the entry you have not taken yet — the manual one only.
-// ACTIVE watches the exits.
-alPlanning = alertsOn and planOK and not planActive and not entryLive
-alLive     = alertsOn and planOK and planActive
+// ACTIVE watches the exits. Neither runs on a non-standard chart, whose bars never
+// traded at the prices they show.
+alPlanning = alertsOn and planOK and stdChart and not planActive and not entryLive
+alLive     = alertsOn and planOK and stdChart and planActive
 
 // THE LOAD. On loading, the script runs once over every bar it can see, the
 // forming one included, and that run counts as history. So the last historical run
@@ -2181,11 +1793,11 @@ varip bool preR1   = false
 varip bool preR2   = false
 varip bool preR3   = false
 if alLoad
-    preStop := planOK and planActive and advPast(stopNow, close)
-    preTgt  := planOK and planActive and tgtOK and favPast(tgtPx, close)
-    preR1   := planOK and planActive and favPast(r1, close)
-    preR2   := planOK and planActive and favPast(r2, close)
-    preR3   := planOK and planActive and favPast(r3, close)
+    preStop := planOK and planActive and advPast(stopNow, livePx)
+    preTgt  := planOK and planActive and tgtOK and favPast(tgtPx, livePx)
+    preR1   := planOK and planActive and favPast(r1, livePx)
+    preR2   := planOK and planActive and favPast(r2, livePx)
+    preR3   := planOK and planActive and favPast(r3, livePx)
 
 // ONCE-PER-LEVEL LATCHES. varip, because on a realtime bar the script runs on
 // every tick and `var` is rolled back before each one: a `var` latch set on tick
@@ -2247,7 +1859,8 @@ if alNew
     sentR1    := sentR1 or newR1
     sentR2    := sentR2 or newR2
     sentR3    := sentR3 or newR3
-if alDup > 0
+// Once per bar, at its close: every update of a bar sees the same crossing again.
+if alDup > 0 and barstate.isconfirmed
     array.set(alStat, 1, array.get(alStat, 1) + alDup)
 
 // RE-ARM. "Through at load" must not mean "silent for ever": a position loaded
@@ -2331,7 +1944,8 @@ CLEAR = color.new(color.gray, 100)
 // that reading it is a no-op — it is here as the strongest binding to the main
 // pane that Pine offers, taken on the chance that it also governs which scale
 // the drawing resolves against. The docs do not say that it does, and nobody has
-// checked on a chart, so it is a hedge and is labelled as one. See manual item 47.
+// checked on a chart, so it is a hedge and is labelled as one. See
+// "Price scale" in TRADINGVIEW-VALIDATION.md.
 lvlLine(ln, x1, p, col, sty, w) =>
     line l = ln
     if na(l)
@@ -2372,8 +1986,8 @@ barMs = chartSec * 1000
 // v1.2.2 anchored these to chart.right_visible_bar_time so the boxes could never
 // leave the screen. That was wrong twice over: it produced exactly the stuck-in-
 // place appearance the original complaint was about, and it made TradingView
-// re-execute the whole script — 13 request.security calls and a 2,190-bar
-// percentile — on every scroll and zoom. Nothing is lost by dropping it, because
+// re-execute the whole script — every request.security call and a
+// 2,190-bar percentile — on every scroll and zoom. Nothing is lost by dropping it, because
 // the level LINES extend both ways: scrolling away from the boxes never costs you
 // the plan's prices.
 //
@@ -2381,7 +1995,8 @@ barMs = chartSec * 1000
 lineL = time
 boxL  = time
 boxR  = time + PLAN_BARS * barMs
-vizOn = showViz and planOK
+vizOn   = drawMode != "Off" and planOK
+vizFull = vizOn and drawMode == "Full"
 
 // VERTICAL SEMANTICS, WRITTEN OUT PER DIRECTION. math.max/math.min over the same
 // two prices produces identical numbers and is shorter, which is exactly the
@@ -2411,13 +2026,13 @@ if barstate.islast
     lnEntry := lvlLine(lnEntry, lineL, vizOn ? entryPx : na, cEntry, line.style_solid, 2)
     lnStop  := lvlLine(lnStop,  lineL, vizOn ? stopNow : na, cStop,  line.style_solid, 2)
     lnTgt   := lvlLine(lnTgt,   lineL, vizOn and tgtOK ? tgtPx : na, cTgt, line.style_solid, 2)
-    lnBE    := lvlLine(lnBE,    lineL, vizOn and showBE ? rt(bePx) : na, cBE, line.style_dotted, 1)
+    lnBE    := lvlLine(lnBE,    lineL, vizFull ? rt(bePx) : na, cBE, line.style_dotted, 1)
     // The R ladder is REFERENCE, so it is thin and dashed and never competes with
     // the three levels that are actually part of the plan. The selected target is
     // the emphasised one, and it is drawn separately above.
-    lnR1 := lvlLine(lnR1, lineL, vizOn and showR ? r1 : na, color.new(cRef, 45), line.style_dashed, 1)
-    lnR2 := lvlLine(lnR2, lineL, vizOn and showR ? r2 : na, color.new(cRef, 55), line.style_dashed, 1)
-    lnR3 := lvlLine(lnR3, lineL, vizOn and showR ? r3 : na, color.new(cRef, 65), line.style_dashed, 1)
+    lnR1 := lvlLine(lnR1, lineL, vizFull ? r1 : na, color.new(cRef, 45), line.style_dashed, 1)
+    lnR2 := lvlLine(lnR2, lineL, vizFull ? r2 : na, color.new(cRef, 55), line.style_dashed, 1)
+    lnR3 := lvlLine(lnR3, lineL, vizFull ? r3 : na, color.new(cRef, 65), line.style_dashed, 1)
 
     // Risk zone: entry to stop. Reward zone: entry to the selected target. Two
     // faint boxes over a finite span of future bars, so the shape of the trade is
@@ -2426,14 +2041,14 @@ if barstate.islast
     bxRwd  := zoneBox(bxRwd,  boxL, boxR, rwdTop, rwdBot, cRwdBg)
 
 // ============================================================== 23. table ====
-// Worst case is the Debug panel: the full Detailed layout plus the debug block.
-// Decision is bounded far below that. Every write is bounds-guarded, so a future
-// section cannot silently drop rows off the end; the ceiling is 100 in Pine.
-TBL_ROWS = 76
+// Above the tallest panel any combination of settings can produce: Market detail
+// with every warning on. A row past the end is not drawn, and the last row is the
+// statement, so the suite builds that combination and checks what comes last.
+TBL_ROWS = 50
 
 // Panel size scales the Decision view, which is the one a user reads at a
-// glance. Detailed and Debug stay one step smaller: they are reference layouts
-// with four times the rows, and at "Large" they would run off the screen.
+// glance. The other screens stay one step smaller: they are reference layouts
+// with up to four times the rows, and at "Large" they would run off the screen.
 szBody = panelSize == "Compact" ? size.tiny : panelSize == "Large" ? size.normal : size.small
 szHead = panelSize == "Compact" ? size.small : panelSize == "Large" ? size.large : size.normal
 szRef  = panelSize == "Large" ? size.small : size.tiny
@@ -2441,16 +2056,16 @@ szRef  = panelSize == "Large" ? size.small : size.tiny
 stateCol(raw) =>
     // The [σ] marker is presentation; strip it before matching so a state's
     // colour never depends on whether it carries the marker. Uppercased so the
-    // Decision vocabulary ("Unusual reduction") and the Detailed one ("UNUSUAL
+    // Decision vocabulary ("Unusual reduction") and the detail one ("UNUSUAL
     // REDUCTION") land on the same colour — one state, one colour, two
     // renderings.
     s = str.upper(str.replace_all(raw, SIG, ""))
     color c = cZebra
-    if str.contains(s, "UNAVAILABLE") or str.contains(s, "INSUFFICIENT") or s == "NO VARIATION" or s == "NOT ENOUGH HISTORY" or str.contains(s, "MISCONFIGURED") or s == "NO DATA" or s == "NOT SET" or s == "NONE ENABLED"
+    if str.contains(s, "UNAVAILABLE") or str.contains(s, "INSUFFICIENT") or s == "NO VARIATION" or s == "NOT ENOUGH HISTORY" or s == "CANNOT COMPUTE" or s == "NO DATA" or s == "NOT SET"
         c := color.new(chart.fg_color, 82)
-    else if str.contains(s, "STALE") or str.contains(s, "MISMATCH") or s == "DATA INCOMPARABLE" or s == "ISSUE" or s == "CHECK" or str.contains(s, "BLOCKED")
+    else if str.contains(s, "STALE") or str.contains(s, "MISMATCH") or str.contains(s, "BLOCKED")
         c := cBadBg
-    else if s == "NORMAL" or s == "FRESH" or s == "ACTIVE" or s == "BALANCED" or s == "FLAT" or s == "NEAR 200D" or s == "NORMAL RELATIVE ACTIVITY" or s == "OK" or s == "NEUTRAL"
+    else if s == "NORMAL" or s == "FRESH" or s == "FLAT" or s == "NEAR 200D" or s == "NORMAL RELATIVE ACTIVITY" or s == "OK" or s == "NEUTRAL"
         c := cZebra
     else if s == "LONG" or str.contains(s, "UPTREND")
         c := color.new(cTgt, 55)
@@ -2480,8 +2095,7 @@ ctxRow(t, i, lbl, word, sub, sz) =>
         table.cell(t, 1, i, word, text_color = cText, bgcolor = stateCol(word), text_size = sz, text_halign = text.align_left)
         table.cell(t, 2, i, sub,  text_color = cFaint, text_size = sz, text_halign = text.align_left)
 
-// Detailed/Debug measure row, unchanged in shape from v1.0: value, then rank,
-// then the coloured state.
+// Detail-screen row: value, then rank, then the coloured state.
 measRow(t, i, lbl, val, st) =>
     if i < TBL_ROWS
         table.cell(t, 0, i, lbl, text_color = cDim, text_size = szRef, text_halign = text.align_left)
@@ -2500,11 +2114,16 @@ val3(raw, p, z) =>
     (na(raw) ? "n/a" : raw) + "  " + pRank(p) + "  " + (na(z) ? "" : sgn2(z) + "σ")
 
 // --- strings the panel needs in more than one place -------------------------
-// The compressed context line, for when a plan is on and the market is the
-// secondary subject. Same three states as the expanded rows, one line.
+// WHICH BAR THIS IS AND WHETHER THE DATA IS CURRENT: the title of every screen that
+// leads with the market. With a plan on, Decision carries it on the MARKET row.
+healthMore = dailyLateTxt == "" ? "" : " · daily bar " + dailyLateTxt
 ctxOneLine = kTrendWord + " · " + (volWhy != "" ? "vol n/a" : str.lower(kVolWord) + " vol") + " · OI " + str.lower(kPosWord)
-ctxAge     = ctxAgeTxt(ctxAgeMs) + (dailyLateTxt == "" ? "" : " · daily bar " + dailyLateTxt)
-healthWord = not coreOK or oiLooksNotional ? "DATA ISSUE" : coreNow ? "DATA OK" : "DATA DELAYED"
+dataBad    = not coreOK or oiLooksNotional
+healthWord = dataBad ? "DATA ISSUE" : coreNow ? "DATA OK" : "DATA DELAYED"
+titleTxt   = "BTC 4H CONTEXT · " + ctxCloseTxt + " · " + healthWord + healthMore
+// "with none missing" is the rule: one absent bar may have held the extreme.
+rngWhy     = na(rngHi) ? "missing data: needs every 4H bar of the last 30 days" : "the 30-day high equals the low"
+rngTxt     = na(rngPos) ? "cannot compute · " + rngWhy : px(rngLo) + " – " + px(rngHi) + " · last 4H close at " + str.tostring(rngPos, "#") + "%"
 // Eight decimals, not four: a quantity printed shorter than the exchange's step
 // is a rounded quantity, and rounding can go UP past what was sized.
 qtyFmt(q)  => na(q) ? "n/a" : str.tostring(q, "#.########") + " " + syminfo.basecurrency
@@ -2512,19 +2131,23 @@ qtyTxt     = qtyTooSmall ? "cannot be ordered" : qtyFmt(qty)
 stepTxt    = planActive ? "actual" : not stepKnown ? "STEP UNKNOWN · unrounded" : ""
 // One sentence, said wherever a loss at the stop is quoted. It replaces the
 // words "max loss": a stop is an order, and an order can fill worse than its price.
-STOP_CAVEAT = "if the stop fills at its price · a gap or slippage loses more"
+STOP_CAVEAT = "if filled at the stop · a gap or slippage loses more"
 tooSmallTxt = "BELOW MINIMUM ORDER · this risk sizes to " + qtyFmt(qtyIdeal) + ", the smallest order is " + qtyFmt(qtyStep) + " · cannot be placed"
 tgtWrongTxt = "wrong side · must be " + (isLong ? "above" : "below") + " entry for a " + (isLong ? "long" : "short")
-alertNote   = (alIntrabar ? "intrabar" : "bar close") + " · recreate the alert after ANY change here"
-preTxt      = preStop ? "Price was already through the stop when this loaded — no alert was sent. It re-arms when a bar closes back inside the stop." : preTgt ? "Price was already through the target when this loaded — no alert was sent. It re-arms when a bar closes back inside the target." : ""
+// One alert state for both plan screens: on only while a plan alert can be sent.
+alSends     = alPlanning or alLive
+alIdleTxt   = not stdChart ? "none are sent on a non-standard chart" : not planOK ? "the plan is not complete" : "a market-following entry is never alerted"
+alertTxt    = not alertsOn ? "" : alSends ? "ALERTS ON · " + (alIntrabar ? "intrabar" : "bar close") + " · recreate the alert after ANY change here" : "ALERTS IDLE · " + alIdleTxt
+preTxt      = preStop ? "Price was already through the stop when this loaded — no alert was sent. It re-arms when a bar closes back inside the stop." : ""
 toStopTxt   = na(toStopR) ? "n/a" : toStopR > 0 ? rAbs(toStopR) : "THROUGH by " + rAbs(-toStopR)
 toTgtTxt    = na(toTargetR) ? "n/a" : toTargetR > 0 ? rAbs(toTargetR) : "REACHED · " + rAbs(-toTargetR) + " past"
-liqTxt      = na(liqPx) ? "none above zero" : px(liqPx)
+levBadTxt   = "INCOMPATIBLE: " + str.tostring(levIn, "#.##") + "x posts " + str.tostring(100.0 / levIn, "#.##") + "% margin, maintenance needs " + str.tostring(mmrIn, "#.##") + "%"
+liqTxt      = levBad ? "not shown · " + levBadTxt : na(liqPx) ? "none above zero" : px(liqPx)
 // Two renderings of one number. Decision gets the percentage, which is what a
 // reader compares against their own tolerance; the ATR multiple is a research
-// unit and belongs with the rest of them in Detailed.
+// unit and belongs with the rest of them in Plan detail.
 stopPctOnly = na(stopDist) or na(entryPx) or entryPx <= 0 ? "" : str.tostring(stopDist / entryPx * 100, "#.##") + "%"
-stopPctTxt = na(stopDist) or na(entryPx) or entryPx <= 0 ? "" : stopPctOnly + " · " + str.tostring(stopDist / patr, "#.##") + " ATR"
+stopPctTxt = na(stopDist) or na(entryPx) or entryPx <= 0 ? "" : stopPctOnly + " · " + (atrOK and stdChart ? str.tostring(stopDist / patr, "#.##") + " ATR" : "ATR n/a")
 riskPctOnly = na(actRisk) or equity <= 0 ? "" : str.tostring(actRisk / equity * 100, "#.##") + "%"
 riskPctTxt = na(actRisk) or equity <= 0 ? "" : riskPctOnly + " · " + rAbs(riskR)
 tgtRTxt    = not tgtOK ? "" : "Gross " + rAbs(tgtGrossR) + " · Net " + rAbs(tgtNetR)
@@ -2533,13 +2156,14 @@ tgtRTxt    = not tgtOK ? "" : "Gross " + rAbs(tgtGrossR) + " · Net " + rAbs(tgt
 // rounds away, the number when it does not, which is the honest version of both.
 tgtRShort  = not tgtOK ? "" : rAbs(tgtGrossR) + (na(tgtNetR) or tgtGrossR - tgtNetR < 0.10 ? "" : " · net " + rAbs(tgtNetR))
 costTxt    = na(costStop) ? "" : rAbs(costLoadR)
-blockTxt   = blkInstr ? "Non-linear instrument — sizing assumes one quote unit per unit of price. Point value " + str.tostring(pointVal, "#.####") + "." : blkChart ? "Non-standard chart type. Its prices are synthetic — switch on Use manual entry to size from a real price." : ""
+instrTxt   = "Non-linear instrument — sizing assumes one quote unit per unit of price. Point value " + str.tostring(pointVal, "#.####") + "."
+chartTxt   = "Non-standard chart type. Its prices are synthetic — " + (not planOn ? "a plan on it needs a typed entry and a typed stop." : blkChart ? "nothing is sized from " + (entryLive and atrStopOn ? "the market price or an ATR stop" : entryLive ? "the market price" : "an ATR stop") + ". Switch to a normal candle chart, or type both entry and stop." : "live P&L and distances are not shown, and no plan alert is sent.")
+setStopTxt = planActive ? "SET STOP · the initial stop you placed. The ATR stop is for planning only." : atrStopOn and not atrOK ? "ATR STOP CANNOT BE COMPUTED · chart ATR(14) is zero or not available. Type a stop price instead." : "SET STOP · enter your invalidation price in the settings"
+blockTxt   = blkInstr ? instrTxt : blkChart ? chartTxt : ""
 
-// FOOTER, and the whole of the product's standing disclaimer. It replaced a
-// full-width AUTOMATIC SIGNAL / NONE VALIDATED row, which spent the most
-// valuable line on the panel restating something that never changes. The meaning
-// is identical: this tool has no automatic entries and does not claim any.
-FOOTER = "DISCRETIONARY MODE · NO AUTO ENTRIES"
+// THE STATEMENT, last on the panel in every mode. The studies in research/ found
+// no tradable entry rule, so what decides the trade is the two things you typed.
+FOOTER = "NO VALIDATED ENTRY SIGNAL · you choose direction and stop"
 
 int rowsUsed = 0
 var table dash = na
@@ -2549,11 +2173,12 @@ if showTable and barstate.islast
     // and merged cells cannot be un-merged, so table.clear() alone would leave a
     // previous layout's merges behind and shear the next one.
     table.delete(dash)
-    dash := table.new(pos, 3, TBL_ROWS, border_width = 1, border_color = color.new(chart.fg_color, 88), frame_width = 1, frame_color = color.new(chart.fg_color, 78))
+    // Opaque, so candles behind the panel cannot be read as part of a number.
+    dash := table.new(pos, 3, TBL_ROWS, bgcolor = color.new(chart.bg_color, 0), border_width = 1, border_color = color.new(chart.fg_color, 88), frame_width = 1, frame_color = color.new(chart.fg_color, 78))
 
     int r = 0
 
-    // ---- event display grouping, shared by both layouts (reads only) ----
+    // ---- event display grouping (reads only) ----
     // Newest first, so the surviving text of a merged group is the latest line
     // and the recorded age is the earliest.
     gKey  = array.new_string(0)
@@ -2585,25 +2210,51 @@ if showTable and barstate.islast
     if gN > 0
         gIdx := array.sort_indices(gRank, order.ascending)
 
+    // ================================================= WARNINGS ==============
+    // First on every screen, each on its own row and only while it is true: they
+    // say when a number below must not be acted on, so none may be left out or
+    // come last.
+    if dataBad
+        wideRow(dash, r, "DATA ISSUE · " + mainSent, cBadBg, szRef)
+        r += 1
+    if not chartBTC
+        wideRow(dash, r, "Chart is not BTC. Market context is always " + refSym + (planOn ? "; the plan uses this chart's price." : "."), cWarnBg, szRef)
+        r += 1
+    if planOn and blkInstr
+        wideRow(dash, r, instrTxt, cBadBg, szRef)
+        r += 1
+    if not stdChart
+        wideRow(dash, r, chartTxt, cBadBg, szRef)
+        r += 1
+    if planOn and pastStop
+        wideRow(dash, r, "PRICE IS AT OR THROUGH YOUR STOP, by " + rAbs(-toStopR), cBadBg, szRef)
+        r += 1
+    if planOn and alertsOn and preTxt != ""
+        wideRow(dash, r, preTxt, cWarnBg, szRef)
+        r += 1
+    if planOn and liqWarn
+        wideRow(dash, r, "STOP IS AT OR BEYOND THE ESTIMATED LIQUIDATION PRICE — the position would be liquidated before the stop is reached.", cBadBg, szRef)
+        r += 1
+    if planOn and qtyTooSmall
+        wideRow(dash, r, tooSmallTxt, cBadBg, szRef)
+        r += 1
+    if planOn and capped
+        wideRow(dash, r, "SIZE CAPPED at " + str.tostring(maxLev, "#.#") + "x equity · you asked to risk " + usd(riskBudget), cWarnBg, szRef)
+        r += 1
+
     // ================================================= DECISION ==============
     // The default, and the product.
     //
-    // DYNAMIC HIERARCHY. With no plan, the market is the subject and gets three
-    // full rows. With a plan on, the PLAN is the subject — you are managing a
-    // position, and position, risk and cost matter more than research — so it
-    // goes to the top and the market compresses to a single line. Nothing
-    // behaving normally is printed in either layout.
+    // DYNAMIC HIERARCHY. With no plan, the market is the subject and gets its own
+    // rows. With a plan on, the PLAN is the subject — you are managing a position,
+    // and position, risk and cost matter more than research — so the market
+    // compresses to two lines under it.
     //
-    // No z-score, no percentile, no sample count, no per-feed freshness, no
-    // research vocabulary, and no adapter housekeeping — an optional feed you
-    // switched on and did not wire is a Detailed problem, not something to spend
-    // the daily panel on.
+    // No z-score, no percentile, no sample count, no per-feed freshness and no
+    // research vocabulary.
     if modeDecision
         if not planOn
-            // ---------- market first ----------
-            wideRow(dash, r, "BTC TRADING ASSISTANT", cHeadBg, szHead)
-            r += 1
-            wideRow(dash, r, "4H CONTEXT · " + healthWord + " · " + ctxAge, cSubBg, szRef)
+            wideRow(dash, r, titleTxt, cHeadBg, szRef)
             r += 1
             ctxRow(dash, r, "MARKET", kTrendWord, kTrendNum, szBody)
             r += 1
@@ -2611,194 +2262,112 @@ if showTable and barstate.islast
             r += 1
             ctxRow(dash, r, "POSITIONING", kPosWord, kPosNum, szBody)
             r += 1
-            if str.length(mainSent) > 0
-                addRow(dash, r, "WATCH", "", mainSent, szRef)
-                r += 1
-            // Said BEFORE a plan exists, not only after. Someone who adds this to
-            // an ETH chart and reads "Strong uptrend" has been misled by the time
-            // they get as far as entering a trade.
-            if not chartBTC
-                wideRow(dash, r, "Chart is not BTC. Market context is always " + refSym + ".", cWarnBg, szRef)
-                r += 1
-            addRow(dash, r, "SET A PLAN", "", "Enable Trade plan to size a trade", szRef)
-            r += 1
         else
-            // ---------- plan first ----------
-            wideRow(dash, r, "BTC TRADE PLAN", cHeadBg, szHead)
-            r += 1
-            wideRow(dash, r, dirTxt + " · " + str.upper(stgTxt), planOK ? cSubBg : cWarnBg, szRef)
+            table.cell(dash, 0, r, dirTxt + " · " + stgTxt, text_color = cText, bgcolor = planOK ? cHeadBg : cWarnBg, text_size = szHead, text_halign = text.align_left)
+            table.cell(dash, 1, r, alertTxt, text_color = cText, bgcolor = planOK ? cHeadBg : cWarnBg, text_size = szRef, text_halign = text.align_left)
+            table.merge_cells(dash, 1, r, 2, r)
             r += 1
 
-            if planFatal
-                wideRow(dash, r, blockTxt, cBadBg, szBody)
-                r += 1
             // The two INCOMPLETE states name the next action instead of calling
             // it an error. A plan with no stop is not broken, it is unfinished,
-            // and the panel that says "invalid plan" teaches nothing.
-            else if needFill
-                wideRow(dash, r, "SET ACTUAL FILL PRICE AND QUANTITY · what you actually got, in Advanced — plan. The planned size is not used.", cBadBg, szBody)
+            // and the panel that says "invalid plan" teaches nothing. A chart or
+            // an instrument that cannot be sized is the warning above.
+            if needFill
+                wideRow(dash, r, "SET ACTUAL FILL PRICE AND QUANTITY · what you actually got, in Position — after you are in. The planned size is not used.", cBadBg, szBody)
                 r += 1
             else if needStop
-                wideRow(dash, r, planActive ? "SET STOP · the initial stop you placed. The ATR stop is for planning only." : "SET STOP · enter your invalidation price in the settings", cBadBg, szBody)
+                wideRow(dash, r, setStopTxt, cBadBg, szBody)
                 r += 1
-            else if not sideOK
-                wideRow(dash, r, na(entryPx) ? "Set a manual entry price." : "The " + (planActive ? "initial " : "") + "stop is on the wrong side of entry for a " + str.lower(dirTxt) + ".", cBadBg, szBody)
+            else if not planFatal and not sideOK
+                wideRow(dash, r, "The " + (planActive ? "initial " : "") + "stop is on the wrong side of entry for a " + str.lower(dirTxt) + ".", cBadBg, szBody)
                 r += 1
-            else
+            else if planOK
                 if planActive
-                    // ACTIVE: the position is on, so the live numbers lead.
-                    addRow(dash, r, "LIVE", rStr(liveR), "1R = " + px(stopDist) + ", fixed at the initial stop", szBody)
-                    r += 1
-                    addRow(dash, r, "NET P&L", susd(livePnlNet), "gross " + susd(livePnlGross) + " · excl. funding", szBody)
-                    r += 1
-                addRow(dash, r, "ENTRY", px(entryPx), entryLive ? "live" : posOpen ? "filled" : "planned", szBody)
-                r += 1
-                addRow(dash, r, "STOP", px(stopNow), stopMoved ? "moved · initial " + px(stopPx) : stopPctOnly, szBody)
-                r += 1
-                if tgtOK
-                    addRow(dash, r, "TARGET", px(tgtPx), tgtRShort, szBody)
+                    // ACTIVE: the position is on, so the live result leads.
+                    addRow(dash, r, "NET P&L", susd(livePnlNet), stdChart ? "gross " + rStr(liveR) + " / " + susd(livePnlGross) + " · excl. funding" : "not shown on this chart type", szBody)
                     r += 1
                 else
-                    addRow(dash, r, "TARGET", tgtWrong ? "NOT USED" : "not set", tgtWrong ? tgtWrongTxt : useCustomTgt ? "set a custom target price" : "", szBody)
+                    addRow(dash, r, "ENTRY", px(entryPx), entryLive ? "live" : "planned", szBody)
+                    r += 1
+                addRow(dash, r, "STOP", px(stopNow), planActive ? toStopTxt + (toStopR > 0 ? " away" : "") + (stopMoved ? " · moved, initial " + px(stopPx) : "") : stopPctOnly, szBody)
+                r += 1
+                if tgtOK
+                    addRow(dash, r, "TARGET", px(tgtPx), planActive ? toTgtTxt + (toTargetR > 0 ? " to go" : "") + " · at " + tgtRShort + (alertsOn and preTgt ? " · already through when this loaded, no alert sent" : "") : tgtRShort, szBody)
+                    r += 1
+                else
+                    addRow(dash, r, "TARGET", tgtWrong ? "NOT USED" : "not set", tgtWrong ? tgtWrongTxt : "", szBody)
+                    r += 1
+                // No size, and no number derived from one, when the exchange would
+                // reject it: the warning above says so. A quantity that cannot be
+                // ordered is not a smaller plan.
+                if not qtyTooSmall
+                    addRow(dash, r, "SIZE", qtyTxt, (planActive ? "filled at " + px(entryPx) + " · " : "") + usd(notional) + (planActive or stepKnown ? "" : " · " + stepTxt), szBody)
+                    r += 1
+                    // Never "max loss". It is what the stop costs IF it fills at
+                    // its price, and the row says so.
+                    addRow(dash, r, planActive ? "INITIAL RISK" : "LOSS AT STOP", usd(actRisk), "est. " + riskPctOnly + (planActive ? " · 1R = " + px(stopDist) : " · " + STOP_CAVEAT), szBody)
                     r += 1
                 if planActive
-                    addRow(dash, r, "TO STOP", toStopTxt, pastStop ? "price is at or through your stop" : "", szBody)
+                    // What the stop is worth where it sits NOW. Separate from
+                    // the initial risk because a trailed stop is a profit.
+                    addRow(dash, r, "AT STOP NOW", susd(stopPnl), (stopPnl >= 0 ? "est. locked-in gain" : "est. loss") + " · " + STOP_CAVEAT, szBody)
                     r += 1
-                    if tgtOK
-                        addRow(dash, r, "TO TARGET", toTgtTxt, "", szBody)
-                        r += 1
+                addRow(dash, r, "COST / BREAKEVEN", usd(costStop) + " / " + px(rt(bePx)), costTxt + (costTxt == "" ? "" : " · ") + str.tostring(beBp, "#.#") + " bp · excl. funding", szBody)
+                r += 1
                 // PRICE→ENTRY answers "how far is the market from where I said I
                 // would get in". With a live entry that distance is zero by
                 // construction, so the row would print +0.00R / $0 / 0.00% on
                 // every bar forever. A row that can only say one thing is not
                 // information, it is furniture.
-                else if not entryLive
-                    addRow(dash, r, "PRICE→ENTRY", rStr(toEntryR), susd(toEntryUsd) + " · " + (na(toEntryPct) ? "" : str.tostring(toEntryPct, "#.##") + "%"), szBody)
+                if not planActive and not entryLive
+                    addRow(dash, r, "PRICE→ENTRY", rStr(toEntryR), stdChart ? susd(toEntryUsd) + " · " + str.tostring(toEntryPct, "#.##") + "%" : "not shown on this chart type", szBody)
                     r += 1
-                if qtyTooSmall
-                    // No size, and no number derived from one. A quantity the
-                    // exchange will reject is not a smaller plan.
-                    wideRow(dash, r, tooSmallTxt, cBadBg, szRef)
-                    r += 1
-                else
-                    addRow(dash, r, "POSITION", usd(notional), qtyTxt + (stepTxt == "" ? "" : " · " + stepTxt), szBody)
-                    r += 1
-                    // Never "max loss". It is what the stop costs IF it fills at
-                    // its price, and the row says so.
-                    addRow(dash, r, planActive ? "INITIAL RISK" : "LOSS AT STOP", usd(actRisk), "est. " + riskPctOnly + (capped ? "  ·  SIZE CAPPED" : ""), szBody)
-                    r += 1
-                    if capped
-                        addRow(dash, r, "", "requested " + usd(riskBudget), "capped at " + str.tostring(maxLev, "#.#") + "x equity", szRef)
-                        r += 1
-                    if planActive
-                        // What the stop is worth where it sits NOW. Separate from
-                        // the initial risk because a trailed stop is a profit.
-                        addRow(dash, r, "AT STOP NOW", susd(stopPnl), stopPnl >= 0 ? "est. locked-in gain" : "est. loss", szBody)
-                        r += 1
-                    addRow(dash, r, "", "", STOP_CAVEAT, szRef)
-                    r += 1
-                    addRow(dash, r, "COST", usd(costStop), costTxt + (planActive ? "" : costOn ? "  ·  in sizing" : "  ·  not in sizing") + " · excl. funding", szBody)
-                    r += 1
-                    if levOn
-                        addRow(dash, r, "MARGIN", usd(margin), str.tostring(levIn, "#.#") + "x isolated" + (margin > equity ? " · MORE THAN EQUITY" : ""), szBody)
-                        r += 1
-                        addRow(dash, r, "LIQUIDATION", liqTxt, "estimate · ignores fees, funding, tiers", szBody)
-                        r += 1
-                        if liqWarn
-                            wideRow(dash, r, "STOP IS AT OR BEYOND THE ESTIMATED LIQUIDATION PRICE — the position would be liquidated before the stop is reached.", cBadBg, szRef)
-                            r += 1
-                addRow(dash, r, "BREAKEVEN", px(rt(bePx)), na(beBp) ? "" : str.tostring(beBp, "#.#") + " bp", szBody)
-                r += 1
-                if alertsOn
-                    addRow(dash, r, "ALERTS", alPlanning or alLive ? "on" : "idle", alPlanning or alLive ? alertNote : "a market-following entry is never alerted", szRef)
-                    r += 1
-                    if preTxt != ""
-                        wideRow(dash, r, preTxt, cWarnBg, szRef)
-                        r += 1
-                if not chartBTC
-                    wideRow(dash, r, "Chart is not BTC. Market context is always " + refSym + "; the plan uses this chart's price.", cWarnBg, szRef)
+                if levOn and not qtyTooSmall
+                    addRow(dash, r, "MARGIN / LIQUIDATION", usd(margin) + " / " + (levBad ? "not shown" : liqTxt), levBad ? levBadTxt : str.tostring(levIn, "#.#") + "x isolated" + (margin > equity ? " · MORE THAN EQUITY" : "") + " · estimate, ignores fees, funding, tiers", szBody)
                     r += 1
 
-            // Market context, compressed. It is still the second thing on the
-            // panel, not the seventh, because a position without context is how
+            // Market context, compressed. A position without context is how
             // people end up short into a squeeze.
-            addRow(dash, r, "4H CONTEXT", "", ctxOneLine, szRef)
+            addRow(dash, r, "MARKET", "", "4H " + ctxCloseTxt + (coreNow ? "" : " · " + healthWord) + healthMore + " · " + ctxOneLine, szRef)
             r += 1
-            if not coreOK or oiLooksNotional
-                addRow(dash, r, "DATA", "", mainSent, szRef)
-                r += 1
-
-        wideRow(dash, r, FOOTER, cZebra, szRef)
+        addRow(dash, r, "30D RANGE", "", rngTxt, szRef)
         r += 1
+        if not planOn
+            addRow(dash, r, "SET A PLAN", "", "Enable Trade plan to size a trade", szRef)
+            r += 1
 
-    // ============================== DETAILED and DEBUG =======================
-    // Every measure with its raw value, its empirical rank and its σ, every
-    // feed's freshness, and the event list.
-    if not modeDecision
-        wideRow(dash, r, "BTC TRADING ASSISTANT — DETAILED", cHeadBg, szRef)
+    // ============================================ MARKET DETAIL ==============
+    // Every measure once, with its raw value, its empirical rank and its σ; what
+    // changed; and how fresh each feed is.
+    if modeMarket
+        wideRow(dash, r, titleTxt, cHeadBg, szRef)
         r += 1
-        wideRow(dash, r, "4H CONTEXT · " + healthWord + " · " + ctxAge + " · chart " + timeframe.period, cSubBg, szRef)
-        r += 1
-
-        // --- RECENT EVENTS ---
+        // The one sentence, and the ranking behind it. Both are absent when
+        // nothing is unusual. A data failure is the warning above, not a sentence.
+        if not dataBad and str.length(mainSent) > 0
+            wideRow(dash, r, "WATCH · " + mainSent, cZebra, szRef)
+            r += 1
+        if anomCount > 0
+            string anomTxt = "UNUSUAL NOW: " + str.tostring(anomCount)
+            idx = array.sort_indices(aExt, order.descending)
+            for k = 0 to anomCount - 1
+                pick = array.get(idx, k)
+                anomTxt += " · " + array.get(aName, pick) + " " + pRank(array.get(aPct, pick))
+            wideRow(dash, r, anomTxt, cWarnBg, szRef)
+            r += 1
+        if changed
+            wideRow(dash, r, "WHAT CHANGED · " + changes, cZebra, szRef)
+            r += 1
         if gN > 0
-            wideRow(dash, r, "RECENT EVENTS", cSubBg, szRef)
-            r += 1
             shownEv = math.min(gN, MAX_EVENTS)
             for k = 0 to shownEv - 1
                 g = array.get(gIdx, k)
                 if r < TBL_ROWS
-                    table.cell(dash, 0, r, ageStr(array.get(gOld, g)), text_color = cFaint, text_size = szRef, text_halign = text.align_left)
+                    table.cell(dash, 0, r, "EVENT · " + ageStr(array.get(gOld, g)), text_color = cFaint, text_size = szRef, text_halign = text.align_left)
                     table.cell(dash, 1, r, evLine(array.get(gTxt, g), array.get(gCnt, g), array.get(gOld, g)), text_color = cText, text_size = szRef, text_halign = text.align_left)
                     table.merge_cells(dash, 1, r, 2, r)
                 r += 1
 
-        // --- WHAT CHANGED --- a header saying "nothing" is a row spent on
-        // nothing, so the section is simply absent when nothing changed.
-        if changed
-            wideRow(dash, r, "WHAT CHANGED — since the last confirmed 4H bar", cSubBg, szRef)
-            r += 1
-            wideRow(dash, r, changes, cZebra, szRef)
-            r += 1
-
-        // --- CURRENT ANOMALIES ---
-        if anomCount > 0
-            wideRow(dash, r, "CURRENT ANOMALIES: " + str.tostring(anomCount), cWarnBg, szRef)
-            r += 1
-            idx = array.sort_indices(aExt, order.descending)
-            shown = math.min(anomCount, MAX_ANOM)
-            for k = 0 to shown - 1
-                pick = array.get(idx, k)
-                if r < TBL_ROWS
-                    table.cell(dash, 0, r, array.get(aName, pick), text_color = cText, text_size = szRef, text_halign = text.align_left)
-                    table.merge_cells(dash, 0, r, 1, r)
-                    table.cell(dash, 2, r, pRank(array.get(aPct, pick)) + "  " + sgn2(array.get(aZ, pick)) + "σ", text_color = cText, bgcolor = color.new(#FF9800, 55), text_size = szRef, text_halign = text.align_right)
-                r += 1
-
-        // --- SETUP REQUIRED --- only when the user enabled an adapter and then
-        // did not wire it. Never for an adapter they simply left off.
-        if str.length(setupTxt) > 0
-            wideRow(dash, r, "SETUP REQUIRED", cWarnBg, szRef)
-            r += 1
-            wideRow(dash, r, setupTxt, cZebra, szRef)
-            r += 1
-
-        // --- MARKET MECHANICS ---
-        wideRow(dash, r, "MARKET MECHANICS — description, not implication", cSubBg, szRef)
-        r += 1
-        measRow(dash, r, "PRICE 24H", na(px24) ? "n/a" : pctS(px24), na(px24) ? (refWhy != "" ? refWhy : "INSUFFICIENT SAMPLE") : mechPx > 0 ? "UP" : mechPx < 0 ? "DOWN" : "FLAT")
-        r += 1
-        measRow(dash, r, "OI 24H", val3(pctS(oiChg24h), oiP24, oiZ24), oi24Lbl)
-        r += 1
-        wideRow(dash, r, "  " + mechLbl, cZebra, szRef)
-        r += 1
-        if str.length(mechSent) > 0
-            wideRow(dash, r, "  " + mechSent, cZebra, szRef)
-            r += 1
-        wideRow(dash, r, "  " + mechNote, cZebra, szRef)
-        r += 1
-
-        // --- TREND / VOLATILITY ---
         wideRow(dash, r, "TREND / VOLATILITY — persistent regime", cSubBg, szRef)
         r += 1
         measRow(dash, r, "TREND", na(trendDist) ? (dailyOK ? "no ATR" : "no daily") : sgn2(trendDist) + " ATR from 200D", trendLbl)
@@ -2809,28 +2378,22 @@ if showTable and barstate.islast
         r += 1
         measRow(dash, r, "MARKET (combined)", "200D " + (trendWhy != "" ? "n/a" : trSt > 0 ? "above" : trSt < 0 ? "below" : "near") + " + 12W " + (na(dMom12w) ? "n/a" : dMom12w > 0 ? "up" : "down"), kTrendWord)
         r += 1
+        measRow(dash, r, "30D RANGE", na(rngPos) ? rngWhy : px(rngLo) + " – " + px(rngHi), na(rngPos) ? "CANNOT COMPUTE" : "last 4H close at " + str.tostring(rngPos, "#") + "%")
+        r += 1
 
-        // --- DERIVATIVES ---
-        wideRow(dash, r, "DERIVATIVES", cSubBg, szRef)
+        // Price and open interest over the same 24 hours, named together: a
+        // description of the mechanics, not an implication.
+        wideRow(dash, r, "POSITIONING", cSubBg, szRef)
+        r += 1
+        measRow(dash, r, "PRICE 24H", pctS(px24), na(px24) ? (refWhy != "" ? refWhy : "INSUFFICIENT SAMPLE") : mechLbl)
         r += 1
         measRow(dash, r, "OI 24H", oiLooksNotional ? "REJECTED [" + (na(oiCur) ? "?" : oiCur) + "]" : oiOK and refOK ? val3(pctS(oiChg24h), oiP24, oiZ24) : "no OI", oi24Lbl)
         r += 1
         measRow(dash, r, "OI 4H *", oiOK and refOK ? val3(pctS(oiChg4h), oiP4, oiZ4) : "no OI", oi4Lbl)
         r += 1
-        measRow(dash, r, "FUNDING", fundOK ? val3(pct4(fundRaw), fundP, fundZ) : (fundingOn ? "check adapter" : "adapter off"), fundLbl)
-        r += 1
         measRow(dash, r, "PREMIUM *", na(premium) ? "no spot/ref" : val3(pct4(premium), premP, premZ), premLbl)
         r += 1
-        measRow(dash, r, "LONG LIQ *", liqLOK ? val3(big(liqLCtx), liqLP, liqLZ) : (liqLOn ? "check adapter" : "adapter off"), liqLLbl)
-        r += 1
-        measRow(dash, r, "SHORT LIQ *", liqSOK ? val3(big(liqSCtx), liqSP, liqSZ) : (liqSOn ? "check adapter" : "adapter off"), liqSLbl)
-        r += 1
-        measRow(dash, r, "LIQ BALANCE", liqBalOK ? val3(sgn2(liqBal), liqBP, liqBZ) : not liqOK ? "both sides needed" : "declare shared unit", liqBLbl)
-        r += 1
-        measRow(dash, r, etfRowLbl, etfOK ? val3(big(etf5d), etfP, etfZ) : (etfOn ? "check adapter" : "adapter off"), etfLbl)
-        r += 1
 
-        // --- PARTICIPATION ---
         wideRow(dash, r, "PARTICIPATION — volume vs the same UTC slot on prior days", cSubBg, szRef)
         r += 1
         measRow(dash, r, "SPOT RVOL *", na(rvolSpot) ? "no volume" : val3(f2(rvolSpot) + "x", rvolSpotP, rvolSpotZ), rsLbl)
@@ -2840,7 +2403,23 @@ if showTable and barstate.islast
         measRow(dash, r, "RELATIVE", partOK ? val3(sgn2(partRaw), partP, partZ) : "no volume", partLbl)
         r += 1
 
-        // --- THE PLAN, in full ---
+        wideRow(dash, r, "DATA HEALTH — by each feed's own bar time", cSubBg, szRef)
+        r += 1
+        measRow(dash, r, "Reference", refSym, statWord(refStat))
+        r += 1
+        measRow(dash, r, "Spot", spotSym, statWord(spotStat))
+        r += 1
+        measRow(dash, r, "Open interest", oiLooksNotional ? "REJECTED — looks USD" : oiSym, oiLooksNotional ? "UNIT MISMATCH" : statWord(oiStat))
+        r += 1
+        measRow(dash, r, "Same 4H bar", "spot " + (spotSync ? "yes" : "no") + " · open interest " + (oiSync ? "yes" : "no"), spotSync and oiSync ? "ALIGNED" : "TIME MISMATCH")
+        r += 1
+        measRow(dash, r, "Daily 200MA", na(dT) ? "1D on reference" : "day of " + str.format_time(dT, "yyyy-MM-dd", "UTC") + " · " + (dailyLateTxt == "" ? "on time" : dailyLateTxt), dailyOK ? statWordD(dailyStat) : dailyWhy)
+        r += 1
+
+    // ============================================== PLAN DETAIL ==============
+    if modePlan
+        wideRow(dash, r, titleTxt, cHeadBg, szRef)
+        r += 1
         wideRow(dash, r, "TRADE PLAN — mechanical arithmetic, not a signal", cSubBg, szRef)
         r += 1
         if not planOn
@@ -2852,6 +2431,9 @@ if showTable and barstate.islast
         else if needFill
             measRow(dash, r, "PLAN", "set the actual fill price and quantity", "NOT SET")
             r += 1
+        else if needStop
+            measRow(dash, r, "PLAN", setStopTxt, "NOT SET")
+            r += 1
         else if not sideOK
             measRow(dash, r, "PLAN", "entry and stop disagree with the direction", "INVALID")
             r += 1
@@ -2860,18 +2442,13 @@ if showTable and barstate.islast
             r += 1
             measRow(dash, r, "ENTRY", px(entryPx), "")
             r += 1
-            // ROW BUDGET. This block is held at the thirteen rows it had before
-            // the position and alert fields were added, because Debug already
-            // runs past TBL_ROWS with every adapter on. New facts ride in cells
-            // that were empty; each keeps its own label.
-            //
             // One stop row. Two labelled prices only when the stop has moved, so
             // an unmoved stop cannot read as two different stops.
             measRow(dash, r, planActive ? "STOP" : "INVALIDATION", (stopMoved ? "initial " + px(stopPx) + "  ·  current " + px(stopNow) : px(stopPx)) + "  (" + stopPctTxt + ")", atrStopOn ? "ATR STOP" : stopMoved ? "MOVED" : planActive ? "AT INITIAL" : "MANUAL STOP")
             r += 1
-            measRow(dash, r, "TARGET", tgtOK ? px(tgtPx) + "  (" + tgtRTxt + ")" : tgtWrong ? tgtWrongTxt : "not set", useCustomTgt ? "CUSTOM TARGET" : "R MULTIPLE")
+            measRow(dash, r, "TARGET", tgtOK ? px(tgtPx) + "  (" + tgtRTxt + ")" : tgtWrong ? tgtWrongTxt : "not set", tgtIn > 0 ? "CUSTOM TARGET" : "R MULTIPLE")
             r += 1
-            measRow(dash, r, "RISK PER UNIT", str.tostring(lossPerUnit, "#.##") + "  = stop " + str.tostring(stopDist, "#.##") + " + cost " + str.tostring(costEntryU + costStopU, "#.##"), planActive ? "" : costOn ? "COSTS IN SIZING" : "COSTS NOT IN SIZING")
+            measRow(dash, r, "RISK PER UNIT", str.tostring(lossPerUnit, "#.##") + "  = stop " + str.tostring(stopDist, "#.##") + " + cost " + str.tostring(costEntryU + costStopU, "#.##"), planActive ? "" : "COSTS IN SIZING")
             r += 1
             measRow(dash, r, "SIZE", qtyTooSmall ? "cannot be ordered  ·  sizes to " + qtyFmt(qtyIdeal) + ", minimum " + qtyFmt(qtyStep) : qtyTxt + "  (" + usd(notional) + ")" + (stepTxt == "" ? "" : "  ·  " + stepTxt), qtyTooSmall ? "BELOW MIN ORDER" : "")
             r += 1
@@ -2897,71 +2474,43 @@ if showTable and barstate.islast
             r += 1
             measRow(dash, r, "LIVE", rStr(liveR) + "  ·  net " + susd(livePnlNet) + "  ·  gross " + susd(livePnlGross), planActive ? "ACTIVE" : "PLANNING")
             r += 1
-            measRow(dash, r, "DISTANCE", "stop " + toStopTxt + (tgtOK ? "  ·  target " + toTgtTxt : "") + "  ·  entry " + rStr(toEntryR) + (alertsOn ? "  ·  alerts " + (alIntrabar ? "intrabar" : "bar close") : ""), not alertsOn ? "" : preStop ? "THROUGH STOP AT LOAD" : preTgt ? "THROUGH TGT AT LOAD" : "RECREATE ALERT IF EDITED")
+            measRow(dash, r, "DISTANCE", "stop " + toStopTxt + (tgtOK ? "  ·  target " + toTgtTxt : "") + "  ·  entry " + rStr(toEntryR) + (not alertsOn ? "" : alSends ? "  ·  alerts " + (alIntrabar ? "intrabar" : "bar close") : "  ·  alerts idle: " + alIdleTxt), not alSends ? "" : preStop ? "THROUGH STOP AT LOAD" : preTgt ? "THROUGH TGT AT LOAD" : "RECREATE ALERT IF EDITED")
             r += 1
 
-        // --- DATA HEALTH, split by what can actually be measured ---
-        wideRow(dash, r, "DATA HEALTH — timestamp-verified (lag is measured)", cSubBg, szRef)
-        r += 1
-        measRow(dash, r, "Reference", refSym, statWord(refStat))
-        r += 1
-        measRow(dash, r, "Spot", spotSym, statWord(spotStat))
-        r += 1
-        measRow(dash, r, "Open interest", oiLooksNotional ? "REJECTED — looks USD" : oiSym, oiLooksNotional ? "UNIT MISMATCH" : statWord(oiStat))
-        r += 1
-        measRow(dash, r, "Same 4H bar", "spot " + (spotSync ? "yes" : "no") + " · open interest " + (oiSync ? "yes" : "no"), spotSync and oiSync ? "ALIGNED" : "TIME MISMATCH")
-        r += 1
-        measRow(dash, r, "Daily 200MA", na(dT) ? "1D on reference" : "day of " + str.format_time(dT, "yyyy-MM-dd", "UTC") + " · " + (dailyLateTxt == "" ? "on time" : dailyLateTxt), dailyOK ? statWordD(dailyStat) : dailyWhy)
-        r += 1
-        wideRow(dash, r, "DATA HEALTH — external adapters (update activity only, no upstream timestamp)", cSubBg, szRef)
-        r += 1
-        measRow(dash, r, "External context", extOn ? str.tostring(nAdConn) + " of " + str.tostring(nAdOn) + " connected" : "off", extOn ? "ENABLED" : "NONE ENABLED")
-        r += 1
-        measRow(dash, r, "Funding", fundingOn ? fundUnit : "off", adaptWord(fdStat))
-        r += 1
-        measRow(dash, r, "ETF flow", etfOn ? (etfNaGated ? "na-gated observations" : etfDailyMode ? "daily value, calendar sample" : "per-bar increment") : "off", adaptWord(etStat))
-        r += 1
-        measRow(dash, r, "Long liquidations", liqLOn ? "adapter" : "off", adaptWord(lLStat))
-        r += 1
-        measRow(dash, r, "Short liquidations", liqSOn ? "adapter" : "off", adaptWord(lSStat))
-        r += 1
-        measRow(dash, r, "Liq pairing", pairedOn ? "declared same unit" : "not declared", pairedOn ? "BALANCE ENABLED" : "BALANCE WITHHELD")
-        r += 1
-        if str.length(issueTxt) > 0
-            wideRow(dash, r, issueTxt, cZebra, szRef)
+        // Without a complete plan there is no DISTANCE row to carry the alert state.
+        if planOn and not planOK and alertsOn
+            measRow(dash, r, "ALERTS", "idle: " + alIdleTxt, "")
             r += 1
 
-        // --- DEBUG --- the internals, and only here. A number in this block
-        // means nothing to a reader who has not read the source, which is
-        // exactly why it does not appear in Decision or Detailed.
-        if modeDebug
-            wideRow(dash, r, "DEBUG — internals; not a reading", color.new(#9C27B0, 45), szRef)
-            r += 1
-            measRow(dash, r, "Context clock", "chart " + timeframe.period + " · ctx " + CTX_TF + " · source last closed 4H · age " + str.tostring(ctxAgeMs / 60000.0, "#") + "m · samples " + str.tostring(array.size(bPrem)) + " · consecutive 4H bars " + str.tostring(ctxRunRaw), newCtx ? "STEPPED" : "HELD")
-            r += 1
-            measRow(dash, r, "Valid samples", "oi4 " + str.tostring(oiN4) + " · oi24 " + str.tostring(oiN24) + " · prem " + str.tostring(premN) + " · part " + str.tostring(partN) + " · min " + str.tostring(MIN_SAMP), "n IN WINDOW")
-            r += 1
-            measRow(dash, r, "Feed status codes", "ref " + str.tostring(refStat) + " · spot " + str.tostring(spotStat) + " · oi " + str.tostring(oiStat) + " · daily " + str.tostring(dailyStat) + " · fd " + str.tostring(fdStat) + " · etf " + str.tostring(etStat) + " · liqL " + str.tostring(lLStat) + " · liqS " + str.tostring(lSStat), "0..4")
-            r += 1
-            measRow(dash, r, "Intensity levels", "oi24 " + str.tostring(oi24Lvl) + " · oi4 " + str.tostring(oi4Lvl) + " · prem " + str.tostring(pmLvl) + " · fund " + str.tostring(fdLvl) + " · etf " + str.tostring(etLvl) + " · part " + str.tostring(ptLvl), "0/1/2")
-            r += 1
-            measRow(dash, r, "Regime codes", "trSt " + str.tostring(trSt) + " · oi24St " + str.tostring(oi24St), "signed")
-            r += 1
-            measRow(dash, r, "Exact z", "oi24 " + sgn2(oiZ24) + " · smoothed " + sgn2(oiZ24s) + " · prem " + sgn2(premZ) + " · part " + sgn2(partZ), "σ, unrounded")
-            r += 1
-            measRow(dash, r, "Event buffer", "accepted " + str.tostring(array.get(evStat, 0)) + " · suppressed " + str.tostring(array.get(evStat, 1)) + " · held " + str.tostring(evCount) + " · display groups " + str.tostring(gN), "EVENT LOG")
-            r += 1
-            measRow(dash, r, "Plan alerts", "fired " + str.tostring(array.get(alStat, 0)) + " · suppressed " + str.tostring(array.get(alStat, 1)) + " · enabled " + (alertsOn ? "yes" : "no"), "ALERT LOG")
-            r += 1
-            measRow(dash, r, "Instrument", "pointvalue " + str.tostring(pointVal, "#.####") + " · mintick " + str.tostring(syminfo.mintick, "#.########") + " · mincontract " + str.tostring(minQty, "#.########") + " · step " + str.tostring(qtyStep, "#.########") + " · standard " + (stdChart ? "yes" : "no"), linearOK ? "LINEAR" : "NON-LINEAR")
-            r += 1
-            measRow(dash, r, "Adapter held bars", "fd " + str.tostring(fdHeld) + " · etf " + str.tostring(etHeld) + " · etfObsAge " + str.tostring(etfObsAge) + " · liqL " + str.tostring(lLHeld) + " · liqS " + str.tostring(lSHeld), "UNCHANGED FOR")
-            r += 1
+    // ============================================== DIAGNOSTICS ==============
+    // The internals, and only here. A number in this block means nothing to a
+    // reader who has not read the source.
+    if not modeDecision and not modeMarket and not modePlan
+        wideRow(dash, r, titleTxt, cHeadBg, szRef)
+        r += 1
+        wideRow(dash, r, "DIAGNOSTICS — internal state; not a reading", color.new(#9C27B0, 45), szRef)
+        r += 1
+        measRow(dash, r, "Context clock", "chart " + timeframe.period + " · ctx " + CTX_TF + " · samples " + str.tostring(array.size(bPrem)) + " · consecutive 4H bars " + str.tostring(ctxRunRaw), newCtx ? "STEPPED" : "HELD")
+        r += 1
+        measRow(dash, r, "Valid samples", "oi4 " + str.tostring(oiN4) + " · oi24 " + str.tostring(oiN24) + " · prem " + str.tostring(premN) + " · part " + str.tostring(partN) + " · min " + str.tostring(MIN_SAMP), "n IN WINDOW")
+        r += 1
+        measRow(dash, r, "Feed status codes", "ref " + str.tostring(refStat) + " · spot " + str.tostring(spotStat) + " · oi " + str.tostring(oiStat) + " · daily " + str.tostring(dailyStat), "0..4")
+        r += 1
+        measRow(dash, r, "Intensity levels", "oi24 " + str.tostring(oi24Lvl) + " · oi4 " + str.tostring(oi4Lvl) + " · prem " + str.tostring(pmLvl) + " · part " + str.tostring(ptLvl), "0/1/2")
+        r += 1
+        measRow(dash, r, "Regime codes", "trSt " + str.tostring(trSt) + " · oi24St " + str.tostring(oi24St), "signed")
+        r += 1
+        measRow(dash, r, "Exact z", "oi24 " + sgn2(oiZ24) + " · smoothed " + sgn2(oiZ24s) + " · prem " + sgn2(premZ) + " · part " + sgn2(partZ), "σ, unrounded")
+        r += 1
+        measRow(dash, r, "Event buffer", "accepted " + str.tostring(array.get(evStat, 0)) + " · suppressed " + str.tostring(array.get(evStat, 1)) + " · held " + str.tostring(evCount) + " · display groups " + str.tostring(gN), "EVENT LOG")
+        r += 1
+        measRow(dash, r, "Plan alerts", "fired " + str.tostring(array.get(alStat, 0)) + " · suppressed " + str.tostring(array.get(alStat, 1)) + " · enabled " + (alertsOn ? "yes" : "no"), "ALERT LOG")
+        r += 1
+        measRow(dash, r, "Instrument", "pointvalue " + str.tostring(pointVal, "#.####") + " · mintick " + str.tostring(syminfo.mintick, "#.########") + " · mincontract " + str.tostring(minQty, "#.########") + " · step " + str.tostring(qtyStep, "#.########") + " · standard " + (stdChart ? "yes" : "no"), linearOK ? "LINEAR" : "NON-LINEAR")
+        r += 1
 
-        wideRow(dash, r, "CONTEXT IS DESCRIPTIVE   PLAN IS ARITHMETIC   NEITHER IS A SIGNAL", cZebra, szRef)
-        r += 1
-        wideRow(dash, r, FOOTER + " · Direction from raw values, abnormality from percentiles. No validated entry or exit model exists — see research/EVIDENCE.md.", cZebra, szRef)
-        r += 1
+    wideRow(dash, r, FOOTER, cZebra, szRef)
+    r += 1
     rowsUsed := r
 
 // ------------------------------------------------------------- 24. plots ----
