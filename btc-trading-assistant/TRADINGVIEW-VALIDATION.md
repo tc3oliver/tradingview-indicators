@@ -130,7 +130,7 @@ verified as delivered rather than as spelled in the source.
 | ...and their construction is exact | the delivered PLANNING message matches `^BTC Trading Assistant · PLANNING · LONG · Entry touched at [\d,.]+$` in full — product, stage, direction, level type and price. Exit alerts are asserted to name which level was touched (Stop / Target / 1R / 2R / 3R) |
 | Stage cannot be misread | ACTIVE messages contain `ACTIVE ·`; ACTIVE never delivers an entry alert for a position already taken, and PLANNING never delivers a stop alert for a trade not yet entered. Both asserted against delivered output, not against source text |
 | Confirmed bars only | touches are gated on `barstate.isconfirmed`, so an intrabar wick that closes back inside does not fire |
-| v1.0 context alerts | unchanged (`alert.freq_once_per_bar_close`) |
+| 4H context alerts | sent with `alert.freq_once_per_bar_close`, at the close of the first chart bar of the new 4H period — the same call as v1.0. What they say, and when they stay silent, is in `tests/context.test.mjs` groups 10–13 |
 
 ### Drawing lifecycle
 
@@ -260,7 +260,7 @@ chart. **None has been performed.**
 
 ---
 
-## MARKET DATA (items 51–62) — offline cannot model these
+## MARKET DATA (items 51–67) — offline cannot model these
 
 `tests/context.test.mjs` runs on generated candles in the offline runtime. The
 items below are where that runtime is known to differ from TradingView, or
@@ -268,18 +268,23 @@ cannot represent the case at all. **None has been performed.**
 
 | # | Check | Why it cannot be automated |
 |---|---|---|
-| 51 | **The script compiles after the market-data rework**, with no warning about tuples, `var` inside a requested function, or loops | No type checking offline. The requested functions (`slotRvolV`, `ctxPx24`, `ctxRun`, `ctxDailyMa`, `ctxDailyMom`) hold state and loop over history inside a `request.security` context |
+| 51 | **The script compiles after the market-data rework**, with no warning about tuples, `var` inside a requested function, or loops | No type checking offline. The requested functions (`slotRvolV`, `ctxPx24`, `ctxRun`, `ctxAtr`, `ctxDailyMa`, `ctxDailyMom`) hold state and loop over history inside a `request.security` context |
 | 52 | **`Same 4H bar` reads ALIGNED on 5m, 15m, 1H and 4H**, and Debug `Context clock` shows the same bar time on all four | The bar time comes from `ctxT()[1]`. Offline, `time[1]` written directly in a request resolves to the wrong bar, so the direct form could not be used and the indirect one is all that was tested |
 | 53 | **Open the same moment on 5m, 15m, 1H and 4H and compare every Detailed row** | The offline parity check splits generated 4H bars into sub-bars. Real lower-timeframe data, real aggregation and symbols with different histories are not modelled |
 | 54 | **One feed missing a 4H bar while the others have it** (rare; look for an exchange outage in history) — the affected rows must read `TIME MISMATCH` or `1 BAR OLD`, and the others must keep their reading | Offline a request for a time no bar covers returns nothing at all, where TradingView carries the last value forward. Only a market-wide gap, and a gap one bar back, could be tested |
 | 55 | **A feed that stops updating** reads STALE after two periods and its rows are withheld | A series that simply ends cannot be served offline |
 | 56 | **The first seconds of a new 4H period** on a 5m chart: the header must not show a reading from the period that just closed as if it were one period older | Depends on the order in which TradingView delivers the first tick of each symbol |
-| 57 | **Context alerts arrive once, at the open of the new 4H period**, on a 4H chart as well as below it | Context events now fire with `alert.freq_once_per_bar` when the closed bar first appears, instead of waiting for the chart bar to close. Real-time alert timing is not modelled offline |
+| 57 | **Context alerts arrive once, at the close of the first chart bar of the new 4H period** — within one chart bar on 5m / 15m / 1H, and four hours after the 4H bar closed on a 4H chart | Events are sent with `alert.freq_once_per_bar_close` on the chart bar where the closed 4H bar first appears. Real-time alert timing is not modelled offline: every offline bar is already closed |
 | 58 | **Volatility percentile populates on a chart with a full year of unbroken 4H history**, and reads `Not enough history` after a gap | The window is 2,190 consecutive 4H bars; a single missing bar withholds the percentile until 2,190 more have passed. Offline samples are too short to reach it at the shipped setting |
 | 59 | **`calc_bars_count` is large enough** for the 28-day slot comparison, the 24-hour lookup and the daily 200-day mean on a long 5m chart | The bound has no effect offline |
 | 60 | **External feeds on a lower timeframe** — wire a funding plot on a 15m chart and on a 4H chart and compare the reading | The sample is the plot's value on the last chart bar before the 4H period opened. The plot itself comes from another indicator and may differ by timeframe; nothing offline can see that |
 | 61 | **A reference symbol with trading sessions** (not 24/7) shows `Not enough history` on windowed rows rather than a wrong number | Windows are validated by timestamp and assume six 4H bars a day. Only the BTC symbols were modelled |
 | 62 | **Residual rounding** — a Detailed reading on TradingView matches the offline number to the precision shown | Same boundary as item 7; more values cross it now that they are computed inside the request |
+| 63 | **A feed that arrives late at the start of a new 4H period** (open interest after the reference price is the usual one). While it is missing, the OI rows read `TIME MISMATCH`; no alert says `extreme flat — (n/a)` or `returned to normal`; and the alert sent at the close of that chart bar matches the RECENT EVENTS line | A reading that is absent announces nothing, and alerts wait for the chart bar to close so a late feed has that long to arrive. Offline every feed is complete on every bar, so the order of arrival cannot be exercised |
+| 64 | **Several events on one chart bar are all delivered.** Find a bar with two or more new RECENT EVENTS lines (an OI change and a premium spike together is common) and confirm an alert arrived for each | Every event goes through one `alert()` call. The offline runtime keeps only the first alert of a bar from one call site, and the Pine documentation does not say what TradingView does with several messages from one call on the closing update. If only one arrives, the events of a bar must be joined into one message |
+| 65 | **On a 5m chart, open interest that arrives after the first 5m bar of the period has closed.** Compare the OI rows on the 5m and the 4H chart for that period, and again 4 and 24 hours later | The 4H sample is written on the first chart bar of the period and not rewritten. A bar that arrives later is not in the sample, so a 5m chart can lack an OI reading the 4H chart has. This was so before the rework and is not changed by it |
+| 66 | **One 4H bar missing from the whole market, with the daily mean still live** (an exchange outage in history). TREND reads `INSUFFICIENT SAMPLE` for the next 13 bars; no `Slow trend →` alert appears then, nor when the ATR returns with the trend on the same side | The offline runtime builds daily bars by counting six 4H bars, so after one missing 4H bar its daily series is out of step and the mean is withheld. Offline the case is tested up to the end of that UTC day, and across a whole missing day |
+| 67 | **A reference bar with a price of zero or below** (unlikely on the default symbols; a custom reference symbol can have one). ATR, TREND and VOLATILITY read `INSUFFICIENT SAMPLE` for 14 bars and realised volatility for 31, then return at a normal size | `ctxAtr` replaces `ta.atr` so the average can start again after such a bar. On clean data the two agree offline to the rounding of the runtime; that they agree on TradingView is item 62 |
 
 ## PRICE-SCALE ALIGNMENT (items 40–46) — the whole point is that nothing offline covers this
 

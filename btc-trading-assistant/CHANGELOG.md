@@ -43,9 +43,33 @@ instead of printing a normal-looking one.
   liquidations are taken from the last chart bar before the new 4H period
   opened, so a closed context is not paired with a value from a bar still
   forming.
-- **Context alerts fire when the closed bar first appears**, once per bar,
-  rather than at the close of the chart bar. The context is already closed, and
-  waiting would have delayed every alert on a 4H chart by four hours.
+- **A bar without a reading announces nothing.** A missing reading used to be
+  remembered as "normal". One missing open-interest bar inside an extreme
+  expansion sent `returned to normal`, `extreme flat — (n/a)`, `returned to
+  normal` and `extreme expansion` again, and repeated it 24 hours later; a
+  missing 4H bar sent `Slow trend → near 200d (n/a ATR)`; a stale OI feed or a
+  quiet funding or ETF source wrote `returned to normal` into WHAT CHANGED.
+  Events, WHAT CHANGED and WATCH now compare a reading with the last bar that
+  had one: an unchanged state is silent across the gap, a changed one is
+  reported once. Feed failures (`data became STALE`, `stopped updating`) are
+  reported as before. An impulse still spiking after a bar with no reading is
+  not announced a second time.
+- **`OI 24H` reads `INSUFFICIENT SAMPLE` on the first bar after a break**, where
+  it printed `NORMAL` beside a z-score of four: its state comes from a two-bar
+  average, and one bar is not two.
+- **The ATR starts again after a bar it cannot use.** A reference bar priced at
+  zero or below, or a gap, used to stay in `ta.atr`'s running average
+  indefinitely — a single close of 0 left the ATR about twenty times too large
+  with every feed `FRESH`. The ATR, the trend distance and realised volatility
+  are now withheld until enough priced, consecutive bars follow. The daily mean
+  and 12-week momentum are withheld the same way for a daily close of zero.
+- **The header reads `DATA DELAYED` when the daily value is `1D OLD`**, and the
+  OI rows no longer print a rank and σ left over from the last good bar when the
+  reference feed is stale.
+- **Context alerts are sent at the close of the chart bar, as before.** On a 4H
+  chart they therefore describe the 4H bar that closed four hours earlier —
+  the same one-bar shift as every reading. A lower-timeframe chart delivers
+  them within one of its own bars.
 
 #### Known limits
 
@@ -55,7 +79,7 @@ instead of printing a normal-looking one.
   value changed; it cannot say the value is the latest.
 - None of this has been run on TradingView. The offline runtime does no type
   checking and differs from TradingView in how it serves a bar that one feed
-  lacks; `TRADINGVIEW-VALIDATION.md` items 51–62 list what to check live.
+  lacks; `TRADINGVIEW-VALIDATION.md` items 51–67 list what to check live.
 
 ## 1.2.5
 

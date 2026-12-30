@@ -17,7 +17,7 @@
 import { pathToFileURL } from 'node:url';
 import {
   run, ser, eq, fin, check, note, section, results, CHART, ALT,
-  BASE, RAW, asMode, setConst, readTable, bser, decode, buildSeries, enable, extMaster, wire,
+  BASE, RAW, rewrite, asMode, setConst, setInput, readTable, bser, decode, buildSeries, enable, extMaster, wire,
 } from './harness.mjs';
 import { generate, START } from './fixtures/synthetic.mjs';
 
@@ -116,10 +116,34 @@ const O = {
     const xs = [];
     for (let j = 0; j < 180; j++) { const v = f(T - j * H4); if (Number.isFinite(v)) xs.push(v); }
     const cur = f(T), n = xs.length;
-    if (n < minN || !Number.isFinite(cur)) return { z: NaN, n };
+    if (n < minN || !Number.isFinite(cur)) return { z: NaN, p: NaN, n };
     const m = xs.reduce((s, x) => s + x, 0) / n;
     const sd = Math.sqrt(xs.reduce((s, x) => s + (x - m) ** 2, 0) / n);
-    return { z: sd > 0 ? (cur - m) / sd : NaN, n };
+    // Rank among the OTHER samples of the window (xs[0] is the value itself).
+    const le = xs.slice(1).filter((x) => x <= cur).length;
+    return { z: sd > 0 ? (cur - m) / sd : NaN, p: sd > 0 ? (100 * le) / (n - 1) : NaN, n };
+  },
+  // Wilder's ATR over CONSECUTIVE, PRICED 4H bars, keyed by bar time. A missing
+  // or repeated bar, or one whose price is zero or negative, ends the run: the
+  // average starts again from the next usable bar and exists once `len` of them
+  // follow each other. The first bar of a run has no previous close to range
+  // against, so its true range is high minus low.
+  atr: (rows, len = 14) => {
+    const out = new Map();
+    let a = NaN, sum = 0, n = 0, prev = null;
+    for (const r of rows) {
+      const ok = r.close > 0 && r.high > 0 && r.low > 0;
+      const cont = ok && prev?.ok && r.t - prev.t === H4;
+      if (!cont) { a = NaN; sum = 0; n = 0; }
+      if (ok) {
+        const tr = cont ? Math.max(r.high - r.low, Math.abs(r.high - prev.close), Math.abs(r.low - prev.close)) : r.high - r.low;
+        n += 1;
+        if (n <= len) { sum += tr; if (n === len) a = sum / len; } else a = (a * (len - 1) + tr) / len;
+        if (n >= len) out.set(r.t, a);
+      }
+      prev = { ...r, ok };
+    }
+    return out;
   },
   // The daily bar the runtime aggregates from 4H bars: the close of the last 4H
   // bar present in that UTC day, absent if the day has no bar at all.
@@ -131,12 +155,14 @@ const O = {
   mom: (ref, t, len = 84) => {
     const D = t - (t % DAY) - DAY;
     for (let k = 0; k <= len; k++) if (!Number.isFinite(O.dayClose(ref, D - k * DAY))) return NaN;
+    if (!(O.dayClose(ref, D) > 0 && O.dayClose(ref, D - len * DAY) > 0)) return NaN;
     return O.dayClose(ref, D) / O.dayClose(ref, D - len * DAY) - 1;
   },
   sma: (ref, t, len = 200) => {
     const D = t - (t % DAY) - DAY;
     let s = 0;
-    for (let k = 0; k < len; k++) { const c = O.dayClose(ref, D - k * DAY); if (!Number.isFinite(c)) return NaN; s += c; }
+    // A close of zero or below is not a price, and a mean over one is not a mean.
+    for (let k = 0; k < len; k++) { const c = O.dayClose(ref, D - k * DAY); if (!(c > 0)) return NaN; s += c; }
     return s / len;
   },
 };
@@ -527,6 +553,8 @@ async function injectionChecks() {
   check(stRef.d.stat.ref[last] === 2, 'stale reference: status STALE');
   check(['t_px24', 't_premium', 't_oiChg24', 't_rvolPerp', 't_rvolSpot', 't_trendDist'].every((f) => Number.isNaN(stRef.v(f)[last]) && Number.isFinite(stRef.v(f)[last - 3])), 'stale reference: every reading built on it is withheld');
   check(/STALE/.test(row(stRef.ctx, 'OI 24H')) && /STALE/.test(row(stRef.ctx, 'TREND')) && /DATA ISSUE/.test(head(stRef.ctx)), `stale reference: rows say STALE (${row(stRef.ctx, 'OI 24H')})`);
+  check(['t_oiZ4', 't_oiZ24', 't_oiZ24s', 't_oiP4', 't_oiP24'].every((f) => Number.isNaN(stRef.v(f)[last]) && Number.isFinite(stRef.v(f)[last - 3])) && !/\dp|σ/.test(row(stRef.ctx, 'OI 24H')),
+    `stale reference: the OI rows print no rank and no σ left over from the last good bar (${row(stRef.ctx, 'OI 24H')})`);
   check(/No data/.test(row((await scene({ chart: rows, ref: without(rows, last - 2, last - 1) })).ctx, 'POSITIONING')), 'stale reference: Decision POSITIONING says No data');
 
   // --- wrong unit: USD-notional open interest ---
@@ -576,7 +604,8 @@ function sourceChecks() {
   check(loose.length === 0, `every requested value is the previous bar's (${loose.join(' | ') || 'all offset by [1]'})`);
   check(!/\bisLTF\b/.test(code), 'no chart-timeframe switch remains between a live and a closed reading');
   check(!/int\(time\[1\]\)/.test(code), 'bar time is requested through ctxT()[1], which the offline runtime resolves correctly');
-  check(!/barstate\.isconfirmed/.test(code.slice(code.indexOf('pushEvent(txt) =>'), code.indexOf('evCount = '))), 'context events do not wait for the chart bar to close — the context is already closed');
+  check(/^conf = newCtx and barstate\.isconfirmed$/m.test(code) && /alert\(txt, alert\.freq_once_per_bar_close\)/.test(code),
+    'context events are sent and recorded once, at the close of the chart bar that first shows the new 4H bar');
 }
 
 // ============================================================================
@@ -612,7 +641,409 @@ async function trendChecks() {
   check(/Strong downtrend/.test(row(lower.ctx, 'MARKET')), `...and the same on a 1H chart of the same moment (${row(lower.ctx, 'MARKET')})`);
 }
 
-const GROUPS = [parityChecks, repaintChecks, windowChecks, slotChecks, syncChecks, normChecks, injectionChecks, sourceChecks, trendChecks];
+// ============================================================================
+// WHAT THE SCRIPT ANNOUNCES — alerts, RECENT EVENTS and WHAT CHANGED
+//
+// An event is sent and recorded by one call, so the alerts of a run ARE its
+// event list. What they should be comes from the oracles below: the ladders the
+// research froze, restated over readings looked up by timestamp, under one rule —
+// A BAR WITHOUT A READING IS NOT A STATE. It announces nothing. The ladder
+// starts again on the next bar that has a reading, and that bar is judged
+// against the last one that had one. So an unchanged state is silent across a
+// gap, and a state that did change is announced once, when a reading says so.
+//
+// Every event goes through ONE alert() call, and the offline runtime keeps one
+// alert per call site per bar whatever the frequency asked for — the second
+// event of a bar would be lost here. The runs below therefore ask for every
+// call (EVERY), which changes nothing but that. The frequency the shipped file
+// asks for is asserted on its source, in group 8.
+const EVERY = (src) => rewrite(src, /alert\(txt, alert\.freq_once_per_bar(_close)?\)/, 'alert(txt, alert.freq_all)', 'every context alert');
+//
+// The offline runtime prints "#.##" with every decimal place.
+const pctS = (x) => `${x >= 0 ? '+' : ''}${(x * 100).toFixed(2)}%`;
+const sgn2 = (x) => `${x >= 0 ? '+' : ''}${x.toFixed(2)}`;
+const pRank = (p) => `${p.toFixed(1)}p`;
+
+const said = (ctx, re) => (ctx.alerts ?? []).filter((a) => re.test(a.message)).map((a) => `${a.bar_index}: ${a.message}`);
+const span = (list, lo, hi) => list.filter((m) => { const i = parseInt(m, 10); return i >= lo && i <= hi; });
+const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+const listCheck = (got, want, msg) => {
+  const ok = check(same(got, want), `${msg} (${got.length} sent, ${want.length} expected)`);
+  if (!ok) {
+    note(`sent, not expected: ${got.filter((m) => !want.includes(m)).join(' | ') || 'none'}`);
+    note(`expected, not sent: ${want.filter((m) => !got.includes(m)).join(' | ') || 'none'}`);
+  }
+  return ok;
+};
+
+// The panel as it stood on chart bar i: the same scene with every later bar
+// deleted from the chart and from each feed.
+async function panelAt(args, i) {
+  const t = args.chart[i].t, cut = { ...args };
+  for (const k of ['chart', 'ref', 'spot', 'oi']) if (args[k]) cut[k] = args[k].filter((r) => r.t <= t);
+  const lines = readTable((await scene(cut)).ctx);
+  const k = lines.findIndex((l) => l.startsWith('WHAT CHANGED'));
+  return {
+    lines, head: lines[1] ?? '', changed: k < 0 ? '' : lines[k + 1],
+    row: (name) => lines.find((l) => l.startsWith(name + ' |')) ?? '(row absent)',
+    // The WHAT CHANGED lines about one measure, without their NEW / CHANGED heading.
+    about: (word) => (k < 0 ? '' : lines[k + 1].split('\n').filter((l) => l.startsWith('  ' + word)).join('\n')),
+  };
+}
+
+// Chart bars on which the context clock stepped, with the bar time it stepped to.
+const ticksOf = (sc) => {
+  const out = [];
+  let seen = -Infinity;
+  sc.v('x_rT').forEach((T, i) => { if (Number.isFinite(T) && T > seen) { seen = T; out.push({ i, T }); } });
+  return out;
+};
+// The OI observations the script was handed: a bar of the feed counts on the
+// chart bar where it arrived stamped with the reference bar's own time.
+const oiSeen = (sc, oiRows) => {
+  const m = mapOf(oiRows), oT = sc.v('x_oiT'), out = new Map();
+  for (const { i, T } of ticksOf(sc)) if (oT[i] === T && m.has(T)) out.set(T, m.get(T));
+  return out;
+};
+
+// Intensity ladder with hysteresis: [enter, exit, extreme enter, extreme exit].
+const climb = (st, a, [e1, x1, e2, x2]) => (st === 0 ? (a >= e2 ? 2 : a >= e1 ? 1 : 0) : a < x1 ? 0 : st === 2 && a < x2 ? 1 : st === 1 && a >= e2 ? 2 : st);
+const OI_LADDER = [1.0, 0.6, 2.0, 1.25];   // frozen in main.pine; restated here, not read from it
+
+// reads[k] is { z, raw, p } for tick k, or null when it has no reading.
+// kind: 0 nothing, 1 new, 2 back to normal, 3 changed.
+// `now` is the ladder, which starts again after a bar without a reading; `st`
+// and `dir` are the last state that was read, which is what a change is against.
+function regime(ticks, reads, ladder) {
+  let now = 0, st = 0, dir = 0;
+  return ticks.map((tk, k) => {
+    const r = reads[k];
+    if (!r) { now = 0; return { ...tk, read: false, kind: 0 }; }
+    now = climb(now, Math.abs(r.z), ladder);
+    const lvl = now, d = Math.sign(r.raw);
+    const kind = lvl === 0 && st === 0 ? 0 : lvl === st && d === dir ? 0 : st === 0 ? 1 : lvl === 0 ? 2 : 3;
+    const out = { ...tk, ...r, read: true, lvl, dir: d, pLvl: st, pDir: dir, kind };
+    st = lvl; dir = d;
+    return out;
+  });
+}
+
+// OI 24H drives its ladder with a two-bar average of z: two CONSECUTIVE context
+// bars. After a bar without a z it starts again, and its first bar back has no
+// average yet — so no reading.
+function oi24Reads(ticks, ref, seen) {
+  const chg = (t) => O.oiChg(ref, seen, t, DAY);
+  let ema = NaN, seed = NaN, lastT = NaN;
+  return ticks.map(({ T }) => {
+    const { z, p } = O.norm(chg, T);
+    if (!Number.isFinite(z)) return null;
+    if (T - lastT !== H4) { ema = NaN; seed = NaN; }
+    lastT = T;
+    if (Number.isNaN(ema) && Number.isNaN(seed)) { seed = z; return null; }
+    ema = Number.isNaN(ema) ? (seed + z) / 2 : ema + (2 / 3) * (z - ema);
+    return { z: ema, raw: chg(T), p };
+  });
+}
+const oiWord = (lvl, dir) => (lvl === 0 ? 'normal' : `${lvl >= 2 ? 'extreme' : 'unusual'} ${dir > 0 ? 'expansion' : dir < 0 ? 'reduction' : 'flat'}`);
+const oi24Alerts = (reg) => reg.flatMap((t) => [
+  ...(t.kind !== 0 && t.lvl !== 0 ? [`${t.i}: OI 24H ${oiWord(t.lvl, t.dir)} ${pRank(t.p)} (${pctS(t.raw)})`] : []),
+  ...(t.kind === 2 ? [`${t.i}: OI 24H returned to normal`] : []),
+]);
+const oi24Changed = (t) => (t.kind === 1 ? `NEW:\n  OI 24H entered ${oiWord(t.lvl, t.dir)}\n` : t.kind === 2 ? 'NORMALIZED:\n  OI 24H returned to normal\n'
+  : t.kind === 3 ? `CHANGED:\n  OI 24H ${oiWord(t.pLvl, t.pDir)} → ${oiWord(t.lvl, t.dir)}\n` : '');
+// OI 4H is an impulse: sent when a bar spikes and the last bar that had a
+// reading did not.
+function oi4Alerts(ticks, ref, seen) {
+  const chg = (t) => O.oiChg(ref, seen, t, H4), out = [];
+  let was = 0;
+  for (const { i, T } of ticks) {
+    const { z, p } = O.norm(chg, T);
+    if (!Number.isFinite(z)) continue;
+    const lvl = Math.abs(z) >= 2 ? 2 : Math.abs(z) >= 1 ? 1 : 0;
+    if (lvl !== 0 && was === 0) out.push(`${i}: OI 4H ${oiWord(lvl, Math.sign(chg(T)))} ${pRank(p)} (${pctS(chg(T))})`);
+    was = lvl;
+  }
+  return out;
+}
+
+// Trend: distance from the daily mean in ATR, through a signed Schmitt trigger
+// (enter 0.5, exit 0.2). A reading needs a usable reference and daily feed, a
+// mean, and an ATR over consecutive priced bars.
+const trendWord = (st) => (st > 0 ? 'above 200d' : st < 0 ? 'below 200d' : 'near 200d');
+function trendRegime(sc, refRows, len = 200) {
+  const ref = mapOf(refRows), atr = O.atr(refRows);
+  let now = 0, st = 0;
+  return ticksOf(sc).map(({ i, T }) => {
+    const a = atr.get(T), m = O.sma(ref, sc.bars[i].t, len), c = ref.get(T)?.close;
+    if (!(a > 0) || !Number.isFinite(m) || !(c > 0) || sc.d.stat.ref[i] < 3 || sc.d.stat.daily[i] < 3) { now = 0; return { i, T, read: false, kind: 0 }; }
+    const x = (c - m) / a;
+    now = now === 0 ? (x >= 0.5 ? 1 : x <= -0.5 ? -1 : 0) : now === 1 && x < 0.2 ? 0 : now === -1 && x > -0.2 ? 0 : now;
+    const out = { i, T, read: true, x, st: now, prev: st, kind: now === st ? 0 : st === 0 ? 1 : now === 0 ? 2 : 3 };
+    st = now;
+    return out;
+  });
+}
+const trendAlerts = (reg) => reg.filter((t) => t.kind !== 0).map((t) => `${t.i}: Slow trend → ${trendWord(t.st)} (${sgn2(t.x)} ATR)`);
+const trendChanged = (t) => (t.kind === 1 ? `  Trend entered ${trendWord(t.st)}` : t.kind === 2 ? '  Trend returned to near the 200D'
+  : t.kind === 3 ? `  Trend ${trendWord(t.prev)} → ${trendWord(t.st)}` : '');
+
+// ============================================================================
+// 10. OPEN INTEREST EVENTS ACROSS A MISSING OR STALE FEED
+async function oiEventChecks() {
+  section('CONTEXT 10 — open interest: a bar without a reading announces nothing, and neither does coming back unchanged');
+
+  // Open interest climbs 1.5% a bar for 20 bars: an extreme 24H expansion that
+  // lasts for days, so a fault can be placed inside it.
+  const rows = mk(420).map((r, i) => ({ ...r, oi: r.oi * 1.015 ** Math.max(0, Math.min(i - 299, 20)) }));
+  const ref = mapOf(rows), G = 308;
+  const study = async (oiRows) => {
+    const args = { chart: rows, oi: oiRows, source: EVERY(asMode(SRC, 'Detailed')), alertMode: 'historical' };
+    const sc = await scene(args);
+    const ticks = ticksOf(sc), seen = oiSeen(sc, oiRows);
+    const reg = regime(ticks, oi24Reads(ticks, ref, seen), OI_LADDER);
+    return {
+      args, sc, reg, at: (i) => reg.find((t) => t.i === i) ?? {},
+      want24: oi24Alerts(reg), got24: said(sc.ctx, /^OI 24H/), want4: oi4Alerts(ticks, ref, seen), got4: said(sc.ctx, /^OI 4H/),
+    };
+  };
+
+  // --- nothing wrong: the genuine transitions, each announced once ---
+  const ok = await study(rows);
+  listCheck(ok.got24, ok.want24, 'no fault: the OI 24H alerts are exactly the oracle\'s, text and bar');
+  listCheck(ok.got4, ok.want4, 'no fault: so are the OI 4H impulse alerts');
+  const entered = ok.reg.find((t) => t.read && t.lvl === 2 && t.dir > 0 && t.pLvl !== 2) ?? {};
+  const left = ok.reg.find((t) => t.i > G && t.kind === 2) ?? {};
+  check(entered.i < G - 2 && [G - 1, G + 3, G + 9].every((i) => ok.at(i).lvl === 2 && ok.at(i).dir > 0) && left.i > G + 9,
+    `the expansion turns extreme on bar ${entered.i}, is still extreme ten bars past bar ${G}, and genuinely ends on bar ${left.i}`);
+  check(ok.got24.includes(`${entered.i}: OI 24H extreme expansion ${pRank(entered.p ?? NaN)} (${pctS(entered.raw ?? NaN)})`),
+    `entering it is announced with the 24-hour change and its rank (${span(ok.got24, entered.i, entered.i).join(' | ')})`);
+  check(ok.got24.includes(`${left.i}: OI 24H returned to normal`), 'a genuine return to normal, on a bar that has a reading, is announced');
+  let p = await panelAt(ok.args, entered.i);
+  check(p.changed === oi24Changed(entered) && p.changed !== '', `WHAT CHANGED on the bar it turns extreme: ${JSON.stringify(p.changed)}`);
+  p = await panelAt(ok.args, left.i);
+  check(p.changed === 'NORMALIZED:\n  OI 24H returned to normal\n', `WHAT CHANGED on the bar it genuinely ends: ${JSON.stringify(p.changed)}`);
+
+  // --- one OI bar missing, inside the extreme expansion ---
+  const miss = await study(without(rows, G));
+  listCheck(miss.got24, miss.want24, 'one OI bar missing: the OI 24H alerts are exactly the oracle\'s');
+  const quiet = miss.reg.filter((t) => t.i >= G && t.i <= G + 9 && !t.read).map((t) => t.i);
+  check(quiet.length >= 4 && [G - 1, G + 3, G + 9].every((i) => miss.at(i).lvl === 2 && miss.at(i).dir > 0),
+    `the state is extreme expansion before the gap, between the gap and its 24-hour echo, and after it (no reading on bars ${quiet.join(', ')})`);
+  const noise = span(miss.got24, G, G + 9);
+  check(noise.length === 0, `...so nothing is announced from the missing bar to ten bars later (sent: ${noise.join(' | ') || 'nothing'})`);
+  let wrong = [];
+  for (let i = G; i <= G + 9; i++) { const c = (await panelAt(miss.args, i)).changed; if (c !== oi24Changed(miss.at(i))) wrong.push(`bar ${i}: ${JSON.stringify(c)}`); }
+  check(wrong.length === 0, `...and WHAT CHANGED is empty on each of those ten bars (${wrong.join(' ; ') || 'all empty'})`);
+  // The first bar back has a 24-hour change and a z, but no two-bar average yet.
+  const rawZ = miss.sc.v('t_oiZ24'), reset = miss.reg.find((t) => t.i > G && !t.read && Number.isFinite(rawZ[t.i])) ?? {};
+  p = await panelAt(miss.args, reset.i ?? 0);
+  const chg24 = O.oiChg(ref, oiSeen(miss.sc, without(rows, G)), reset.T, DAY);
+  check(reset.i > G && Math.abs(rawZ[reset.i]) >= 2 && p.row('OI 24H').includes(pctS(chg24)) && /INSUFFICIENT SAMPLE/.test(p.row('OI 24H')) && !/NORMAL/.test(p.row('OI 24H')),
+    `first bar back (bar ${reset.i}, z ${rawZ[reset.i]?.toFixed(2)}): the row shows the change and INSUFFICIENT SAMPLE, never NORMAL (${p.row('OI 24H')})`);
+  check(miss.sc.d.lvl.oi24[reset.i] === 0 && !p.lines.some((l) => l.startsWith('OI 24H ') && !l.startsWith('OI 24H |')), '...and it is not listed as a current anomaly without a state');
+  listCheck(miss.got4, miss.want4, 'one OI bar missing: an OI 4H spike that spans the gap is not announced a second time');
+
+  // --- the OI feed absent for four bars, then one bar stale ---
+  const stale = await study(without(rows, G, G + 1, G + 2, G + 3));
+  listCheck(stale.got24, stale.want24, 'OI feed stale: the OI 24H alerts are exactly the oracle\'s');
+  const during = span(stale.got24, G, G + 6);
+  check(stale.sc.d.stat.oi[G] === 0 && stale.sc.d.stat.oi[G + 4] === 2 && during.length === 0,
+    `no OI 24H announcement while the feed is unavailable or stale (sent: ${during.join(' | ') || 'nothing'})`);
+  const health = said(stale.sc.ctx, /^Open interest/);
+  check(same(health, [`${G + 4}: Open interest data became STALE`, `${G + 5}: Open interest data available again`]),
+    `the data failure itself is still announced, and its recovery (${health.join(' | ')})`);
+  wrong = [];
+  for (const i of [G, G + 4, G + 5]) { const c = (await panelAt(stale.args, i)).changed; if (c !== '') wrong.push(`bar ${i}: ${JSON.stringify(c)}`); }
+  check(wrong.length === 0, `WHAT CHANGED says nothing when the feed goes, turns stale or comes back (${wrong.join(' ; ') || 'empty on all three'})`);
+}
+
+// ============================================================================
+// 11. TREND EVENTS ACROSS A MARKET-WIDE GAP
+async function trendEventChecks() {
+  section('CONTEXT 11 — trend: a missing 4H bar is not a return to the 200-day mean');
+
+  // The real 200-day window. One 4H bar missing from the chart and every feed,
+  // far below the mean: the ATR is withheld for the next 13 bars.
+  //
+  // OFFLINE LIMIT. The runtime builds daily bars by counting six 4H bars, so
+  // after one missing 4H bar every later daily bar is four hours out of step and
+  // the 200-day mean is withheld for the rest of this run. The bars before that
+  // happens — the rest of the UTC day — are the ones the review reported; the
+  // return of the ATR with a live daily mean is tested with whole days below,
+  // and on a live chart.
+  const whole = mk(1500), g = 1300, rows = outage(whole, g);
+  const args = { chart: rows, source: EVERY(asMode(SRC, 'Detailed')), alertMode: 'historical' };
+  const sc = await scene(args), reg = trendRegime(sc, rows);
+  const at = (i) => reg.find((t) => t.i === i) ?? {};
+  const noAtr = sc.v('t_atr14').slice(g + 1, g + 5).every(Number.isNaN) && sc.d.stat.daily.slice(g + 1, g + 5).every((v) => v === 4);
+  check(at(g - 1).st === -1 && at(g - 1).x < -10 && noAtr && !at(g + 1).read,
+    `below the mean before the gap (${at(g - 1).x?.toFixed(2)} ATR); after it the daily mean is still FRESH and there is no ATR`);
+  const got = said(sc.ctx, /^Slow trend/);
+  listCheck(got, trendAlerts(reg), 'one 4H bar missing: the trend alerts are exactly the oracle\'s');
+  check(span(got, g - 1, rows.length).length === 0, `nothing is announced once the ATR is withheld (sent: ${span(got, g - 1, rows.length).join(' | ') || 'nothing'})`);
+  let p = await panelAt(args, g + 1);
+  check(p.about('Trend') === '' && /INSUFFICIENT SAMPLE/.test(p.row('TREND')), `WHAT CHANGED has no trend line on the first bar without an ATR (${JSON.stringify(p.about('Trend'))}; ${p.row('TREND')})`);
+
+  // A 12-day mean and a whole UTC day missing, so daily bars stay in step and the
+  // reading comes back twelve days later. Before the gap the price climbs away
+  // from its mean. After it, it either keeps climbing or falls away below.
+  const src12 = EVERY(asMode(setConst(SRC, 'D_MA_LEN', 12), 'Detailed'));
+  const g2 = 246, gone = Array.from({ length: 6 }, (_, k) => g2 + k);
+  const scale = (r, k) => ({ ...r, open: r.open * k, high: r.high * k, low: r.low * k, close: r.close * k, spotOpen: r.spotOpen * k, spotHigh: r.spotHigh * k, spotLow: r.spotLow * k, spotClose: r.spotClose * k });
+  const drift = (after) => outage(mk(420).map((r, i) => scale(r, i < 150 ? 1 : i <= g2 ? 1.004 ** (i - 150) : 1.004 ** (g2 - 150) * after ** (i - g2))), ...gone);
+  const study = async (rows12) => {
+    const a = { chart: rows12, source: src12, alertMode: 'historical' };
+    const s = await scene(a), r = trendRegime(s, rows12, 12);
+    return { a, r, got: said(s.ctx, /^Slow trend/), last: r.filter((t) => t.read && t.i < g2).at(-1) ?? {}, back: r.find((t) => t.i >= g2 && t.read) ?? {} };
+  };
+
+  const up = await study(drift(1.004));
+  listCheck(up.got, trendAlerts(up.r), 'a day missing, price above the mean throughout: the trend alerts are exactly the oracle\'s');
+  check(up.last.st === 1 && up.back.st === 1 && up.back.kind === 0 && up.back.i - g2 > 60 && span(up.got, 0, g2 - 1).length >= 2,
+    `above the mean before the gap (${up.last.x?.toFixed(2)} ATR) and when the reading returns ${up.back.i - g2} bars later (${up.back.x?.toFixed(2)} ATR); real transitions earlier in the run`);
+  check(span(up.got, g2 - 1, up.back.i + 1).length === 0, `nothing is announced while it is withheld or when it returns unchanged (sent: ${span(up.got, g2 - 1, up.back.i + 1).join(' | ') || 'nothing'})`);
+  p = await panelAt(up.a, g2);
+  check(p.about('Trend') === '', `WHAT CHANGED has no trend line on the first bar without a reading (${JSON.stringify(p.about('Trend'))})`);
+  p = await panelAt(up.a, up.back.i ?? 0);
+  check(p.about('Trend') === '' && /ABOVE 200D/.test(p.row('TREND')), `...nor on the bar it returns (${JSON.stringify(p.about('Trend'))}; ${p.row('TREND')})`);
+  p = await panelAt({ ...up.a, source: EVERY(setConst(SRC, 'D_MA_LEN', 12)) }, up.back.i ?? 0);
+  check(!p.lines.some((l) => /Trend state changed/.test(l)), 'Decision: WATCH does not report a trend change there either');
+
+  // The trend really does change sides while there is no reading: said once, on
+  // the first bar that can measure it.
+  const dn = await study(drift(0.996));
+  listCheck(dn.got, trendAlerts(dn.r), 'price changes sides during the gap: the trend alerts are exactly the oracle\'s');
+  check(dn.last.st === 1 && dn.back.st === -1 && same(span(dn.got, g2 - 1, dn.back.i), [`${dn.back.i}: Slow trend → below 200d (${sgn2(dn.back.x ?? NaN)} ATR)`]),
+    `...one alert, on the bar the reading returns (${span(dn.got, g2 - 1, dn.back.i ?? 0).join(' | ') || 'nothing'})`);
+  p = await panelAt(dn.a, dn.back.i ?? 0);
+  check(p.about('Trend') === '  Trend above 200d → below 200d' && p.about('Trend') === trendChanged(dn.back), `...and WHAT CHANGED states it once (${JSON.stringify(p.about('Trend'))})`);
+}
+
+// ============================================================================
+// 12. A PRICE THAT IS NOT A PRICE, AND TWO HEADER / ROW LEAKS
+async function priceChecks() {
+  section('CONTEXT 12 — a reference price of zero or below is averaged into nothing');
+
+  // 12-day mean and 9-day momentum, so both daily windows fill in 420 bars.
+  const src = EVERY(asMode(setConst(setConst(SRC, 'D_MA_LEN', 12), 'D_MOM_DAYS', 9), 'Detailed'));
+  const rows = mk(420), Z = 300;            // 00:00 bar: not the one that closes a day
+  const at = (k) => k + 1;                  // the chart bar that reads 4H bar k
+  for (const bad of [0, -250]) {
+    const refRows = patch(rows, Z, { close: bad }), ref = mapOf(refRows), atr = O.atr(refRows);
+    const args = { chart: rows, ref: refRows, source: src, alertMode: 'historical' };
+    const sc = await scene(args);
+    const a = sc.v('t_atr14'), rv = sc.v('t_rvol30');
+    let [n, wrong, first] = against(sc, 't_atr14', (T) => atr.get(T), { tol: 1e-7 });
+    check(n > 400 && wrong === 0, `close ${bad}: the ATR is Wilder's average over consecutive priced bars, or absent (${n} bars, ${wrong} wrong)`);
+    if (first) note(first);
+    check(sc.d.stat.ref[at(Z)] === 0 && Number.isNaN(a[at(Z)]) && Number.isNaN(a[at(Z + 13)]) && Number.isFinite(a[at(Z + 14)]),
+      `close ${bad}: the bar itself reads UNAVAILABLE, and the ATR is withheld until 14 priced bars follow it`);
+    const ratio = a[at(Z + 14)] / a[at(Z - 1)];
+    check(ratio > 0.5 && ratio < 2, `close ${bad}: when it returns it is an ATR of the market, not of the bad print (${a[at(Z + 14)]?.toFixed(1)} against ${a[at(Z - 1)]?.toFixed(1)} before)`);
+    [n, wrong, first] = against(sc, 't_trendDist', (T, i) => { const c = ref.get(T)?.close; return c > 0 ? (c - O.sma(ref, sc.bars[i].t, 12)) / atr.get(T) : NaN; }, { tol: 1e-6, needs: ['ref', 'daily'] });
+    check(n > 300 && wrong === 0 && fin(sc.v('t_trendDist')).length > 250, `close ${bad}: the trend distance uses that ATR or is absent (${n} bars, ${wrong} wrong)`);
+    if (first) note(first);
+    check(Number.isNaN(rv[at(Z)]) && Number.isNaN(rv[at(Z + 30)]) && Number.isFinite(rv[at(Z + 31)]) && Number.isFinite(rv[at(Z - 1)]),
+      `close ${bad}: realised volatility is withheld until 30 returns between priced bars exist again`);
+    listCheck(said(sc.ctx, /^Slow trend/), trendAlerts(trendRegime(sc, refRows, 12)), `close ${bad}: the trend alerts are exactly the oracle's — the bad bar is not a transition`);
+    if (bad === 0) {
+      const p = await panelAt(args, at(Z) + 3);
+      check(/INSUFFICIENT SAMPLE/.test(p.row('TREND')) && /INSUFFICIENT SAMPLE/.test(p.row('VOLATILITY')) && /DATA OK/.test(p.head),
+        `close 0, three bars later: the feed is current again, and the rows that need an ATR say INSUFFICIENT SAMPLE (${p.row('TREND')})`);
+    }
+  }
+
+  // The bad print closes a UTC day, so it is a daily close as well.
+  const Zd = 305, dRows = patch(rows, Zd, { close: 0 }), dm = mapOf(dRows);
+  const dd = await scene({ chart: rows, ref: dRows, source: src });
+  const sma = dd.v('x_dSma200'), mom = dd.v('t_mom12w');
+  let smaBad = 0, momBad = 0, firstD = '';
+  for (let i = 0; i < rows.length; i++) {
+    const ws = O.sma(dm, rows[i].t, 12), wm = O.mom(dm, rows[i].t, 9);
+    if (!near(NaNor(sma[i]), ws, 1e-7)) { smaBad += 1; firstD ||= `mean at bar ${i}: got ${sma[i]}, want ${ws}`; }
+    if (!near(NaNor(mom[i]), wm, 1e-7)) { momBad += 1; firstD ||= `momentum at bar ${i}: got ${mom[i]}, want ${wm}`; }
+  }
+  check(smaBad === 0 && Number.isFinite(sma[Zd]) && Number.isNaN(sma[Zd + 1]) && Number.isNaN(sma[Zd + 72]) && Number.isFinite(sma[Zd + 73]),
+    `a daily close of zero: the daily mean is absent for the 12 days that contain it, not pulled down by it (${smaBad} wrong)`);
+  check(momBad === 0 && Number.isNaN(mom[Zd + 1]) && Number.isFinite(mom[Zd + 7]), `...and the momentum that would end on it is absent, not −100% (${momBad} wrong; got ${mom[Zd + 1]})`);
+  if (firstD) note(firstD);
+
+  // Two whole UTC days missing. On the day after, every 4H feed is current again
+  // but the last closed daily bar is three days back.
+  const hole = outage(rows, ...Array.from({ length: 12 }, (_, i) => 300 + i));
+  const p = await panelAt({ chart: hole, source: src }, 302);
+  check(/1D OLD/.test(p.row('Daily 200MA')) && /FRESH/.test(p.row('Reference')) && /ALIGNED/.test(p.row('Same 4H bar')), `the daily value is 1D OLD while every 4H feed is FRESH and aligned (${p.row('Daily 200MA')})`);
+  check(/DATA DELAYED/.test(p.head) && !/DATA OK/.test(p.head), `...and the header says DATA DELAYED, not DATA OK (${p.head})`);
+}
+
+// ============================================================================
+// 13. EXTERNAL FEEDS THAT GO QUIET OR BLANK
+async function adapterChecks() {
+  section('CONTEXT 13 — external feeds: going quiet or blank is not "returned to normal"');
+
+  const rows = mk(440);
+  // key: the adapter's name in the status and level packs. msg(E): the alert
+  // expected when it turns extreme, built from the script's own rank on that bar.
+  const gapCase = async ({ name, key, source, state, entry, health, back }) => {
+    const args = { chart: rows, source: EVERY(asMode(source, 'Detailed')), alertMode: 'historical' };
+    const sc = await scene(args);
+    const lvl = sc.d.lvl[key], dir = sc.d.dir[key], st = sc.d.stat[key];
+    const E = lvl.findIndex((v, i) => i > 320 && v === 2);
+    const S = st.findIndex((v, i) => i > E && v < 3), R = st.findIndex((v, i) => i > S && v >= 3);
+    check(E > 320 && S > E && R > S && lvl[S - 1] === 2 && dir[S - 1] === 1 && lvl[R] === 2 && dir[R] === 1,
+      `${name}: extreme on bar ${E}, the feed stops being usable on bar ${S} and returns on bar ${R} in the same state`);
+    const stateMsgs = span(said(sc.ctx, state), E, R), feedMsgs = span(said(sc.ctx, new RegExp(`^${name} adapter`)), S, R);
+    check(same(stateMsgs, [`${E}: ${entry(sc, E, lvl[E - 1])}`]), `${name}: one announcement, when it turns extreme; none when the feed fails or returns (${stateMsgs.join(' | ') || 'nothing'})`);
+    check(same(feedMsgs, health(S, R)), `${name}: the feed's own failure and recovery are still announced (${feedMsgs.join(' | ') || 'nothing'})`);
+    const pS = await panelAt(args, S), pR = await panelAt(args, R);
+    check(pS.about(back) === '' && pR.about(back) === '', `${name}: WHAT CHANGED has no line for it on either bar (${JSON.stringify(pS.about(back))}, ${JSON.stringify(pR.about(back))})`);
+    return { args, sc, lvl, st, R };
+  };
+
+  // Funding jumps and then repeats the same number: LIKELY STALE after 24 hours.
+  let fund = enable(extMaster(SRC), 'funding');
+  fund = wire(fund, 'Aggregated funding rate', 'extFunding = bar_index >= 330 and bar_index < 342 ? 0.001 : bar_index >= 342 and bar_index < 348 ? 0.001 + (bar_index - 341) * 0.00001 : math.sin(bar_index * 0.7) * 0.0001');
+  const f = await gapCase({
+    name: 'Funding', key: 'fd', source: fund, state: /^Funding (?!adapter)/, back: 'Funding',
+    entry: (sc, E) => `Funding extreme long funding ${pRank(sc.v('t_fundP')[E])}`,
+    health: (S, R) => [`${S}: Funding adapter stopped updating (LIKELY STALE)`, `${R}: Funding adapter started updating again`],
+  });
+  // ...and later really does fall back: that is a reading, and it is reported.
+  const N = f.lvl.findIndex((v, i) => i > f.R && v === 0 && f.st[i] >= 3);
+  const pN = await panelAt(f.args, N);
+  check(N > f.R && pN.about('Funding') === '  Funding returned to normal', `Funding: a genuine return to normal on bar ${N} is in WHAT CHANGED (${JSON.stringify(pN.about('Funding'))})`);
+
+  // ETF flow, per-bar increments, blank for three bars in the middle of an inflow.
+  let etf = setInput(enable(extMaster(SRC), 'ETF flow'), 'string', '"Daily value, repeated within the day"', '"Per-bar increment"', 'ETF shape');
+  etf = wire(etf, 'US spot BTC ETF net flow', 'extEtf     = bar_index >= 345 and bar_index < 348 ? na : (bar_index >= 330 and bar_index < 370 ? 5000000.0 : 0.0) + math.sin(bar_index * 0.9) * 100000.0');
+  await gapCase({
+    name: 'ETF', key: 'et', source: etf, state: /^ETF 30-BAR SUM/, back: 'ETF',
+    entry: (sc, E, was) => `ETF 30-BAR SUM ${was === 1 ? 'unusual inflow → ' : ''}extreme inflow ${pRank(sc.v('t_etfP')[E])}`,
+    health: (S, R) => [`${R}: ETF adapter started updating again`],
+  });
+
+  // ETF 5 CAL-DAY: the samples exactly 0, 1, 2, 3 and 4 days back. If one of
+  // those bars does not exist there is no five-day total — a missing day is not
+  // a day of zero flow.
+  let cal = enable(extMaster(SRC), 'ETF flow');
+  cal = wire(cal, 'US spot BTC ETF net flow', 'extEtf     = (math.floor(time / 14400000) % 7 - 3) * 1000000.0');
+  const whole = mk(260), M = 200, calRows = outage(whole, M), have = new Set(calRows.map((r) => r.t));
+  const flow = (T) => ((T / H4) % 7 - 3) * 1e6;
+  const sum5 = (T) => ([0, 1, 2, 3, 4].every((k) => have.has(T - k * DAY)) ? [0, 1, 2, 3, 4].reduce((s, k) => s + flow(T - k * DAY), 0) : NaN);
+  const cArgs = { chart: calRows, source: asMode(cal, 'Detailed') };
+  const c = await scene(cArgs), e5 = c.v('t_etf5d'), tick = (m) => ticksOf(c).find((t) => t.T === whole[m].t)?.i ?? -1;
+  const [n, wrong, first] = against(c, 't_etf5d', sum5, { needs: ['ref', 'et'] });
+  check(n > 150 && wrong === 0 && fin(e5).length > 150, `ETF 5 CAL-DAY is the sum of the five daily samples by timestamp, or absent (${n} bars, ${wrong} wrong)`);
+  if (first) note(first);
+  const holes = [1, 2, 3, 4].map((k) => e5[tick(M + 6 * k)]);
+  check(holes.every(Number.isNaN) && Number.isFinite(e5[tick(M + 30)]) && Number.isFinite(e5[tick(M + 7)]),
+    `with one day's sample missing there is no total on the four bars that need it, and no zero in its place (${holes.join(', ')})`);
+  const pc = await panelAt(cArgs, tick(M + 12));
+  check(/INSUFFICIENT SAMPLE/.test(pc.row('ETF 5 CAL-DAY')) && !/NORMAL/.test(pc.row('ETF 5 CAL-DAY')), `...and the row says INSUFFICIENT SAMPLE (${pc.row('ETF 5 CAL-DAY')})`);
+}
+
+const GROUPS = [parityChecks, repaintChecks, windowChecks, slotChecks, syncChecks, normChecks, injectionChecks, sourceChecks, trendChecks,
+  oiEventChecks, trendEventChecks, priceChecks, adapterChecks];
 // `only`: group numbers to run, for working on one group at a time.
 export async function contextChecks(only = []) {
   for (const [k, g] of GROUPS.entries()) if (only.length === 0 || only.includes(k + 1)) await g();

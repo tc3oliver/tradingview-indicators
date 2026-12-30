@@ -902,10 +902,8 @@ export async function alertChecks() {
   check(/barstate\.isconfirmed and not na\(lvl\)/.test(RAW),
     'touches are evaluated on confirmed bars, so an intrabar wick that closes back inside does not fire');
 
-  // The 4H context alerts fire once per chart bar, on its first update: what they
-  // report is a 4H bar that has already closed, so waiting for the chart bar to
-  // close as well would only deliver the same event late.
-  check(/alert\(txt, alert\.freq_once_per_bar\)/.test(RAW), 'the 4H context alerts fire once per bar, about a 4H bar that has already closed');
+  // The 4H context alerts from v1.0 are untouched.
+  check(/alert\(txt, alert\.freq_once_per_bar_close\)/.test(RAW), 'the confirmed 4H context alerts are unchanged');
 }
 
 // ---------------------------------------------------------------------------
