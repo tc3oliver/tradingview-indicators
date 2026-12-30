@@ -244,7 +244,7 @@ showMa    = input.bool(false, "Daily 200MA", group = G_UI, tooltip = "Off by def
 G_ALERT = "Plan alerts"
 AL_CLOSE = "Bar close (confirmed)"
 AL_TICK  = "Intrabar (as price trades)"
-alertsOn = input.bool(false, "Enable plan alerts", group = G_ALERT, tooltip = "PLANNING alerts when price crosses your MANUAL entry. An entry that follows the market, and an ATR stop, never alert. ACTIVE alerts when price crosses your current stop or your target, gaps included.\n\nCreate the alert on the indicator with 'Any alert() function call'.\n\nRECREATE IT AFTER ANY CHANGE. TradingView runs an alert on a copy of these settings taken when the alert was created. Changing direction, entry, stop, quantity or anything else here changes the chart and NOT the running alert. Every message carries direction, entry, stop and quantity so a stale alert can be recognised.\n\nNothing on historical bars fires or is remembered. If price is already through the stop when the script loads, the panel says so and no alert is sent for it.")
+alertsOn = input.bool(false, "Enable plan alerts", group = G_ALERT, tooltip = "PLANNING alerts when price crosses your MANUAL entry. An entry that follows the market, and an ATR stop, never alert. ACTIVE alerts when price crosses your current stop or your target, gaps included.\n\nCreate the alert on the indicator with 'Any alert() function call'.\n\nRECREATE IT AFTER ANY CHANGE. TradingView runs an alert on a copy of these settings taken when the alert was created. Changing direction, entry, stop, quantity or anything else here changes the chart and NOT the running alert. Every message carries direction, entry, stop and quantity so a stale alert can be recognised.\n\nNothing on historical bars fires or is remembered. If price is already through the stop when the script loads, the panel says so and no alert is sent for it — until a bar closes back on the other side, after which the next crossing alerts as usual.")
 alertWhen = input.string(AL_CLOSE, "  Alert timing", options = [AL_CLOSE, AL_TICK], group = G_ALERT, active = alertsOn, tooltip = "Bar close (default): a level is checked once, when the bar closes, against the bar's whole range. A wick through the level counts and is reported at that close — up to one bar late, never repainted, and a stop and target in one bar arrive as one message.\n\nIntrabar: fires on the first tick that trades at or through the level, once per level. A wick counts the moment it happens.\n\nBar close is the default because the alert is a notification, not the stop itself — your stop order on the exchange is what protects the position — and a confirmed bar is the only timing whose behaviour is the same on every tick feed.")
 alertR   = input.bool(false, "  Also alert at 1R / 2R / 3R", group = G_ALERT, active = alertsOn, tooltip = "Off by default: three extra levels is three times the noise, and the target alert already covers the exit you planned.")
 
@@ -1766,7 +1766,9 @@ liqWarn = levOn and not na(liqPx) and (isLong ? stopNow <= liqPx : stopNow >= li
 //  5. Once per level per run. Changing any input restarts the script and re-arms
 //     everything; price oscillating around an unchanged level does not.
 //  6. A level price is already through when the script loads is reported on the
-//     panel and is not a new event.
+//     panel and is not a new event — until a realtime bar CLOSES back on the
+//     untouched side. Then it is an ordinary level again, and the next crossing
+//     is sent once.
 //
 // alStat: [0] messages sent, [1] crossings suppressed by the once-per-level latch.
 var array<int> alStat = array.new_int(2, 0)
@@ -1800,9 +1802,9 @@ favGap(lvl) => favPast(lvl, open) and lvl != open
 gapTxt(g) => g ? " (gapped through, opened " + px(open) + ")" : ""
 
 // ALREADY THROUGH AT LOAD. Where the last HISTORICAL close left price relative to
-// each exit. Written on historical bars only and never by a realtime one, so it
-// describes the moment the script loaded. A level already through is shown on
-// the panel and sends nothing: it did not just happen.
+// each exit. A level already through is shown on the panel and sends nothing: it
+// did not just happen. History only ever SETS these flags. A realtime bar only
+// ever CLEARS them, at its close, at the foot of this section.
 var bool preStop = false
 var bool preTgt  = false
 var bool preR1   = false
@@ -1874,6 +1876,23 @@ if alNew
     sentR3    := sentR3 or newR3
 if alDup > 0
     array.set(alStat, 1, array.get(alStat, 1) + alDup)
+
+// RE-ARM. "Through at load" must not mean "silent for ever": a position loaded
+// below its stop that recovers and then breaks the stop again has been stopped
+// NOW, and that is exactly the alert the user is waiting for. A realtime bar
+// that CLOSES back on the untouched side makes the level ordinary again.
+//
+// Done AFTER the crossings above were judged, so the recovering bar — whose own
+// range still reaches through the level — sends nothing itself. Only a close
+// counts, in both timings: a forming bar that pokes back inside and falls out
+// again has recovered nothing. Writing a `var` here is safe because the closing
+// tick is the one execution whose values are kept.
+if alRT and barstate.isconfirmed
+    preStop := preStop and advPast(stopNow, close)
+    preTgt  := preTgt and favPast(tgtPx, close)
+    preR1   := preR1 and favPast(r1, close)
+    preR2   := preR2 and favPast(r2, close)
+    preR3   := preR3 and favPast(r3, close)
 
 // ================================================== 21. adaptive palette =====
 // One palette derived from the chart's own background, so the same script is
@@ -2124,7 +2143,7 @@ STOP_CAVEAT = "if the stop fills at its price · a gap or slippage loses more"
 tooSmallTxt = "BELOW MINIMUM ORDER · this risk sizes to " + qtyFmt(qtyIdeal) + ", the smallest order is " + qtyFmt(qtyStep) + " · cannot be placed"
 tgtWrongTxt = "wrong side · must be " + (isLong ? "above" : "below") + " entry for a " + (isLong ? "long" : "short")
 alertNote   = (alIntrabar ? "intrabar" : "bar close") + " · recreate the alert after ANY change here"
-preTxt      = preStop ? "Price was already through the stop when this loaded — no alert was sent for it." : preTgt ? "Price was already through the target when this loaded — no alert was sent for it." : ""
+preTxt      = preStop ? "Price was already through the stop when this loaded — no alert was sent. It re-arms when a bar closes back inside the stop." : preTgt ? "Price was already through the target when this loaded — no alert was sent. It re-arms when a bar closes back inside the target." : ""
 toStopTxt   = na(toStopR) ? "n/a" : toStopR > 0 ? rAbs(toStopR) : "THROUGH by " + rAbs(-toStopR)
 toTgtTxt    = na(toTargetR) ? "n/a" : toTargetR > 0 ? rAbs(toTargetR) : "REACHED · " + rAbs(-toTargetR) + " past"
 liqTxt      = na(liqPx) ? "none above zero" : px(liqPx)

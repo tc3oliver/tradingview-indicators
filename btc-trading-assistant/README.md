@@ -457,9 +457,15 @@ which came first.
 Changing any setting restarts the script and arms everything again.
 
 **History changes nothing.** Alerts exist on realtime bars only. Nothing on a
-historical bar is sent, counted or remembered. If price is *already through* your
-stop when the script loads, the panel says so and no alert is sent — it did not
-just happen.
+historical bar is sent, counted or remembered.
+
+**Already through at load.** If the last historical close is already beyond your
+stop (or your target, or an R level) when the script loads, the panel says so and
+no alert is sent — it did not just happen. The level is not silenced for good:
+once a realtime bar **closes** back on the untouched side it is armed again, and
+the next crossing alerts once like any other. The bar that closes back inside
+sends nothing itself. Only a close re-arms, in both timings — a forming bar that
+trades back inside and falls out again has recovered nothing.
 
 **Timing** is a setting, `Alert timing`:
 

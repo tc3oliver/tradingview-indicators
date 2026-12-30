@@ -380,6 +380,45 @@ export async function planChecks() {
     check(planMsgs(pre).length === 0, `price already through the stop at load is not a new event (${planMsgs(pre).length} sent)`);
     check(last(pre, 'k_preStop') === 1 && /already through the stop when this loaded/.test(panel(pre)) && /THROUGH by/.test(panel(pre)), '...and the panel reports it');
 
+    // RE-ARMED BY A CLOSE BACK INSIDE. Through at load is not through for ever:
+    // once a REALTIME bar closes back on the untouched side, the level is live
+    // again and the next crossing is a new event — sent once, like any other.
+    // Checked in both timings; offline each bar is one execution, so what differs
+    // between them here is only that the same rule holds.
+    for (const intrabar of [false, true]) for (const dir of ['Long', 'Short']) {
+      const L = dir === 'Long', when = intrabar ? 'intrabar' : 'bar close';
+      // Stop 950 / 1050. History ends through it. Realtime: still through; closes
+      // back inside (its own range still spans the stop); crosses again; recovers;
+      // crosses a second time.
+      const m = (a) => (L ? a : a.map((x) => 2000 - x)).sort((x, y) => x - y);
+      const bar = (o, h, l, c) => { const [lo, hi] = m([l, h]); return [L ? o : 2000 - o, hi, lo, L ? c : 2000 - c]; };
+      const seq = [...flat(1000, WARM), bar(1000, 1001, 925, 930),
+        bar(930, 940, 925, 935), bar(935, 965, 930, 960), bar(960, 962, 940, 945), bar(945, 970, 940, 965), bar(965, 966, 930, 935)];
+      const o = { dir, entry: 1000, stop: L ? 950 : 1050, stage: 'Active', alerts: true, intrabar, rtFrom: WARM + 1 };
+      const still = await go(seq.slice(0, WARM + 2), o, { alertMode: 'historical' });
+      check(planMsgs(still).length === 0 && last(still, 'k_preStop') === 1, `${when} · ${dir.toLowerCase()}: through the stop at load and still through — nothing sent, panel flag on`);
+      const back = await go(seq.slice(0, WARM + 3), o, { alertMode: 'historical' });
+      check(planMsgs(back).length === 0 && last(back, 'k_preStop') === 0 && !/already through/.test(panel(back)),
+        `${when} · ${dir.toLowerCase()}: the bar that closes back inside sends nothing itself and clears the flag (flag ${last(back, 'k_preStop')})`);
+      const again = await go(seq, o, { alertMode: 'historical' });
+      const sent = planMsgs(again);
+      check(sent.length === 1 && /Stop crossed/.test(sent[0] ?? ''), `${when} · ${dir.toLowerCase()}: the next crossing of the stop IS sent, once, across two further crossings (${sent.length} sent)`);
+
+      // Target 1100 / 900 with 1R and 2R behind price at load, 3R ahead of it.
+      const fav = [...flat(1000, WARM), bar(1000, 1125, 995, 1120), bar(1120, 1125, 1030, 1040), bar(1040, 1160, 1035, 1155), bar(1155, 1160, 1030, 1040), bar(1040, 1160, 1035, 1155)];
+      const f = await go(fav, { ...o, alertR: true }, { alertMode: 'historical' });
+      const fm = planMsgs(f);
+      check(fm.length === 1 && ['Target crossed', '1R crossed', '2R crossed', '3R crossed'].every((w) => fm[0].includes(w)),
+        `${when} · ${dir.toLowerCase()}: target, 1R and 2R through at load re-arm the same way and are sent once with 3R (${fm.length} sent${fm[0] ? ': ' + fm[0].split(' | ')[0].split(' · ').slice(3).join(' · ') : ''})`);
+    }
+    // A FORMING bar back inside the stop re-arms nothing: only a close does.
+    {
+      const nowSlot = Math.floor(Date.now() / H4) * H4;
+      const seq = [...flat(1000, WARM), [1000, 1001, 925, 930], [930, 965, 925, 960]];
+      const forming = await go(seq, { entry: 1000, stop: 950, stage: 'Active', alerts: true, intrabar: true }, { t0: nowSlot - (seq.length - 1) * H4 });
+      check(last(forming, 'k_preStop') === 1 && planMsgs(forming).length === 0, 'intrabar: a forming bar trading back inside the stop does not re-arm it — only its close can');
+    }
+
     // HISTORY NEVER COUNTS. 30 historical bars cross the stop and the target
     // repeatedly; the counters stay at zero until realtime starts.
     const churn = [...flat(1000, WARM), ...Array.from({ length: 30 }, (_, i) => (i % 2 ? [1000, 1110, 990, 1000] : [1000, 1010, 940, 1000]))];

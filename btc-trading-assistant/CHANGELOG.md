@@ -57,8 +57,10 @@ just happened.
   its own bar by definition and the second re-armed every bar.
 - Everything crossed in one bar is one message, stop first; a stop and a target
   together are marked as order unknown. Messages carry entry, stop and quantity.
-- Price already through the stop when the script loads is reported on the panel
-  and is not sent as a new event.
+- Price already through a level when the script loads is reported on the panel
+  and is not sent as a new event. It is re-armed when a realtime bar closes back
+  on the untouched side, so a stop that is recovered and then broken again does
+  alert. Stop, target and 1R / 2R / 3R all behave this way.
 
 **Added**
 
