@@ -327,3 +327,62 @@ export function branchTypeLint(text) {
   }
   return bad;
 }
+
+// ----------------------------------------------------------- several ticks --
+// A REALTIME STREAM with rollback, for what one execution per bar cannot show.
+// `src` is run as history, its last row standing for the bar as it was when the
+// script loaded. Each tick then re-executes a bar: { row, isnew, confirmed }. A
+// row with the last row's time updates that bar; a later one opens the next.
+// opts.onTick(ctx, i) reads the state between ticks, so one run serves several checks.
+//
+// The offline runtime can undo a bar and run it again, but rolls `varip` back
+// like `var`. Here every name the SOURCE declares varip keeps its value, which is
+// the one difference Pine defines between them — so declaring one `var` instead
+// changes what these tests see. This models the documented rollback; it is not a
+// recording of TradingView.
+export const runLive = async (src, ticks, opts = {}) => {
+  const source = opts.source ?? BASE;
+  const candle = (r) => buildSeries([r], opts)[CHART][0];
+  const p = new PineTS(makeProvider({ 240: buildSeries(src, opts) }, opts), CHART, '240', src.length);
+  const now = { isrealtime: false, isnew: true, isconfirmed: true };
+  const init = p._initializeContext.bind(p);
+  p._initializeContext = (...a) => {
+    const c = init(...a);
+    c.pine.barstate = {
+      get isrealtime() { return now.isrealtime; }, get ishistory() { return !now.isrealtime; },
+      get isnew() { return now.isnew; }, get isconfirmed() { return now.isconfirmed; },
+      get isfirst() { return c.idx === 0; }, get islast() { return c.idx === c.length - 1; },
+      get islastconfirmedhistory() { return false; },
+    };
+    return c;
+  };
+  const varip = [...source.matchAll(/^varip\s+[\w<>]+\s+(\w+)\s*=/gm)].map((m) => m[1]);
+  const held = (c) => ['var', 'let'].flatMap((k) => Object.entries(c[k] ?? {}))
+    .filter(([k]) => varip.some((n) => k === n || k.endsWith(`_${n}`))).map(([, s]) => s);
+  const ctx = await p.run(source);
+  if (varip.length !== held(ctx).length) throw new Error(`runLive: ${varip.length} varip names in the source, ${held(ctx).length} found in the runtime — fix the harness`);
+  const restore = p._restoreVarState.bind(p);
+  p._restoreVarState = (c, snap) => {
+    const keep = held(c).map((s) => [s, s.data.at(-1)]);
+    restore(c, snap);
+    for (const [s, v] of keep) s.data[s.data.length - 1] = v;
+  };
+  ctx.sent = []; // messages sent, by tick
+  for (const { row, isnew = false, confirmed = false } of ticks) {
+    const before = ctx.alerts.length;
+    Object.assign(now, { isrealtime: true, isnew, isconfirmed: confirmed });
+    const c = candle(row), at = p.data.length - 1;
+    if (c.openTime === p.data[at].openTime) {
+      p._updateMarketData = async () => { p._replaceCandle(at, c); return { newCandles: 0, updatedLastCandle: true }; };
+      await p.updateTail(ctx);
+    } else {
+      ctx._varSnapshot = p._snapshotVarState(ctx);
+      p._appendCandle(c);
+      ctx.length = p.data.length; ctx.dataVersion = (ctx.dataVersion || 0) + 1;
+      await p._executeIterations(ctx, p._transpiledCode, at + 1, at + 2);
+    }
+    ctx.sent.push(ctx.alerts.slice(before).map((x) => x.message));
+    opts.onTick?.(ctx, ctx.sent.length - 1);
+  }
+  return ctx;
+};

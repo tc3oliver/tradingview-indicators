@@ -448,10 +448,12 @@ on.
 bar that gaps clean over the level alerts and says `gapped through`. The entry is
 crossed from either side, including by a gap from the previous close.
 
-**One message per bar.** Everything crossed in one evaluation is listed in a
-single message with the stop first. A stop and a target in the same bar are
-marked `SAME BAR, ORDER UNKNOWN`: the bar's range shows that both traded, not
-which came first.
+**One message per evaluation.** Everything crossed in one evaluation is listed in
+a single message with the stop first. At `Bar close` that is one message per bar
+at most. At `Intrabar` every update is an evaluation, so one bar can send several
+messages: a stop on one update and a target on a later one arrive separately. A
+stop and a target found in the same evaluation are marked `SAME BAR, ORDER
+UNKNOWN`: the bar's range shows that both traded, not which came first.
 
 **Once per level.** Price oscillating around an unchanged level alerts once.
 Changing any setting restarts the script and arms everything again.
@@ -459,13 +461,21 @@ Changing any setting restarts the script and arms everything again.
 **History changes nothing.** Alerts exist on realtime bars only. Nothing on a
 historical bar is sent, counted or remembered.
 
-**Already through at load.** If the last historical close is already beyond your
-stop (or your target, or an R level) when the script loads, the panel says so and
-no alert is sent — it did not just happen. The level is not silenced for good:
+**Already through at load.** If price is already beyond your stop (or your target,
+or an R level) when the script loads, the panel says so and no alert is sent — it did not just happen. The level is not silenced for good:
 once a realtime bar **closes** back on the untouched side it is armed again, and
 the next crossing alerts once like any other. The bar that closes back inside
 sends nothing itself. Only a close re-arms, in both timings — a forming bar that
 trades back inside and falls out again has recovered nothing.
+
+**The bar you load on.** Loading the script, or changing any setting, usually
+happens in the middle of a bar. That bar's high and low include what traded before
+the load, so an old wick through a level is **not** reported, at either timing.
+What trades after the load is: from the price at the load onward, and whenever the
+bar makes a new high or low. A bar that opens after the load is judged on its whole
+range, gaps included. One case cannot be recovered: if price passes a level between
+two updates, inside the range the bar already had, the bar does not show that it
+happened again.
 
 **Timing** is a setting, `Alert timing`:
 

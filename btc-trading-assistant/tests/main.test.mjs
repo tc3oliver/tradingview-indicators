@@ -670,7 +670,7 @@ export async function instrumentChecks() {
   check(/BELOW MINIMUM ORDER/.test(readTable(tiny).join('\n')), '...and named on the panel');
 
   // §24: printed and drawn levels sit on the instrument's tick grid.
-  check(/mtick = syminfo\.mintick/.test(RAW) && /math\.round\(p \/ mtick\) \* mtick/.test(RAW),
+  check(/mtick = syminfo\.mintick/.test(RAW) && /math\.floor\(p \/ mtick \+ 0\.5 \+ 1e-9\) \* mtick/.test(RAW),
     'levels are rounded to the instrument tick, written out so it is observable offline');
 }
 

@@ -42,6 +42,9 @@ just happened.
   order cannot be placed and shows no position. With no step reported it says
   `STEP UNKNOWN`; `Quantity step` lets you supply one.
 - A custom target on the wrong side of entry says so instead of going blank.
+- Entry and target always round half a tick up. On a 0.1 tick, 59999.95 became
+  59999.9 because the division lands just under the half. The stop still rounds
+  away from entry.
 - An ATR stop or an R ladder that would land at or below zero is withheld.
 - `MAX LOSS` is now `LOSS AT STOP`, marked as an estimate, with the caveat that a
   gap or slippage loses more. Cost and P&L rows are marked `excl. funding`.
@@ -55,12 +58,18 @@ just happened.
   level to lie inside the bar's range.
 - A market-following entry and an ATR stop no longer alert. The first is inside
   its own bar by definition and the second re-armed every bar.
-- Everything crossed in one bar is one message, stop first; a stop and a target
-  together are marked as order unknown. Messages carry entry, stop and quantity.
+- Everything crossed in one evaluation is one message, stop first; a stop and a
+  target together are marked as order unknown. That is one message per bar at most
+  at `Bar close`; at `Intrabar` each update is an evaluation, so a bar can send
+  more than one. Messages carry entry, stop and quantity.
 - Price already through a level when the script loads is reported on the panel
   and is not sent as a new event. It is re-armed when a realtime bar closes back
   on the untouched side, so a stop that is recovered and then broken again does
   alert. Stop, target and 1R / 2R / 3R all behave this way.
+- The bar that was forming when the script loaded is judged only on what trades
+  after the load. Loading, or changing any setting, used to report a wick from
+  earlier in that bar as a new crossing. Bars that open later are still judged on
+  their whole range, gaps included.
 
 **Added**
 

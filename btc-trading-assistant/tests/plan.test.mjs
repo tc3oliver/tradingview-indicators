@@ -3,7 +3,9 @@
 // New plan / alert tests go here, not in main.test.mjs, so parallel work does
 // not collide in one file. Same conventions as main.test.mjs: import what you
 // need from ./harness.mjs (and `plan` from ./main.test.mjs), open a `section`,
-// and report through `check`. run.mjs awaits planChecks() once.
+// and report through `check`. run.mjs runs each exported
+// section in its own process: the offline runtime gets slower and larger with
+// every run it has done, so one long section takes far longer than two halves.
 //
 // EVERY BAR IN THIS FILE IS WRITTEN BY HAND. No market data is read: a scenario
 // is a handful of candles whose open, high, low and close are chosen so that
@@ -11,7 +13,7 @@
 // definition of the quantity — a simulated exit, a rounding rule — never by
 // reading back an intermediate value of the script under test.
 
-import { run, ser, bser, check, note, section, readTable, RAW, rows, extMaster, enable, wire, asMode } from './harness.mjs';
+import { run, runLive, ser, bser, check, note, section, readTable, RAW, rows, extMaster, enable, wire, asMode } from './harness.mjs';
 import { plan } from './main.test.mjs';
 
 // ------------------------------------------------------------------ bars ----
@@ -37,10 +39,10 @@ const bool = (src, label, v) => src.replace(new RegExp(`input\\.bool\\((?:true|f
 const line = (src, name, expr) => src.replace(new RegExp(`^(${name}\\s*)= [^\\n]+$`, 'm'), `$1= ${expr}`);
 // Observation hooks this file needs beyond the shared instrumented build. Added
 // only when the source defines the name, for the same reason as above.
-const HOOKS = ['stopNow', 'stopPnl', 'liqPx', 'margin', 'qtyIdeal', 'lossPerUnit'];
+const HOOKS = ['tgtPx', 'stopNow', 'stopPnl', 'liqPx', 'margin', 'qtyIdeal', 'lossPerUnit'];
 const BOOLS = ['preStop', 'preTgt', 'tgtWrong', 'liqWarn', 'stopMoved', 'tgtOK', 'pastStop'];
 const hooks = (src) => {
-  const has = (n) => new RegExp(`^${n}\\s*(:?=|=>)|^var bool ${n} `, 'm').test(src);
+  const has = (n) => new RegExp(`^${n}\\s*(:?=|=>)|^(var|varip) bool ${n} `, 'm').test(src);
   return src + '\n'
     + HOOKS.filter(has).map((n) => `plot(${n}, "k_${n}", display = display.none)`).join('\n') + '\n'
     + BOOLS.filter(has).map((n) => `plot(${n} ? 1 : 0, "k_${n}", display = display.none)`).join('\n') + '\n';
@@ -66,7 +68,11 @@ const build = (o) => {
   if (o.mode) x = x.replace('input.string("Decision", "Detail level"', `input.string("${o.mode}", "Detail level"`);
   return hooks(x);
 };
-const go = (bars, o, opts = {}) => run(mk(bars, opts.t0), { source: build(o), ...opts });
+// THE BAR BEFORE THE LAST IS WHERE THE SCRIPT "LOADS", unless a case says
+// otherwise. The bar a script loads on is judged only on what trades after the
+// load, and offline a bar is one execution, so a crossing has to sit on a bar
+// that opened later to be seen at all.
+const go = (bars, o, opts = {}) => run(mk(bars, opts.t0), { source: build({ rtFrom: bars.length - 2, ...o }), alertMode: 'historical', ...opts });
 const last = (ctx, k) => ser(ctx, k).at(-1);
 const planMsgs = (ctx) => (ctx.alerts ?? []).map((a) => a.message).filter((m) => / · (PLANNING|ACTIVE) · /.test(m));
 const panel = (ctx) => readTable(ctx).join('\n');
@@ -115,12 +121,32 @@ function truth(o, close) {
   };
 }
 
+// LET V8 FINISH BEFORE THE RUNNER EXITS. These sections compile the whole
+// script a hundred times and more, and V8 baseline-compiles the newest of those
+// on a background thread. If the runner calls process.exit() while that thread
+// is waiting for a garbage collection only the main thread can perform, the
+// main thread — now blocked joining it — never performs it, and the process
+// prints its summary and hangs for ever. Seen in a stack sample:
+// BaselineBatchCompilerJob → CollectionBarrier::AwaitCollectionBackground on
+// the worker, WorkerThreadsTaskRunner::Shutdown → uv_thread_join on main.
+// Returning to the event loop for a moment lets the pending collection run.
+const settleV8 = () => new Promise((r) => setTimeout(r, 1000));
+
 export async function planChecks() {
   // FIRST, WHILE THE PROCESS IS NEW. The two runs on the long series cost about
-  // 100 MB each in a fresh process and several gigabytes after the two hundred
-  // short runs below, in a runtime that never gives memory back — enough for a
+  // 100 MB each in a fresh process and several gigabytes after the hundred
+  // and more short runs below, in a runtime that never gives memory back — enough for a
   // hosted Linux runner to kill the whole test step.
   section('PANEL — the plan block does not grow the table');
+  // The panel is a table declared with TBL_ROWS rows; a row written past the end
+  // is silently dropped, and the first to go is the closing disclaimer. Measured
+  // on the committed dataset at its busiest bar, with a full plan, margin and
+  // alerts on and every warning showing.
+  //
+  // Detailed must fit. Debug with all four adapters already ran to 81 rows before
+  // the position and alert fields existed — a standing overflow that is not this
+  // change's to fix — so it is held at 81: a row added to the plan block from now
+  // on fails here instead of pushing more of the panel off the end.
   {
     const TBL = +RAW.match(/^TBL_ROWS = (\d+)$/m)[1], DEBUG_BEFORE = 81;
     // THE BUSIEST BAR, BY INDEX. Found by scanning the anomaly count over all
@@ -355,6 +381,15 @@ export async function planChecks() {
       check(p.includes(L ? '58000.00' : '62000.50') && p.includes('60000.50') && near(last(c, 't_rskBot'), L ? 58000 : 60000.5) && near(last(c, 't_rskTop'), L ? 60000.5 : 62000.5),
         `O8 ${dir.toLowerCase()}: the panel and the drawing show those same prices`);
     }
+    // HALF A TICK GOES UP, every time. 57999.95 / 0.1 is 579999.4999… in binary,
+    // and plain rounding sent it down to 57999.9 while 60000.25 on a 0.5 tick went
+    // up. The stop is not rounded this way at all: it goes away from the entry.
+    for (const dir of ['Long', 'Short']) {
+      const L = dir === 'Long';
+      const c = await go(flat(58500, WARM, 300), { dir, entry: 58500, rawEntry: 58500.05, stop: L ? 57000 : 60000, rawStop: L ? 57000.05 : 60000.05, target: L ? 59999.95 : 56999.95, rawTarget: L ? 59999.95 : 56999.95, eq: 25000, risk: 2, tick: 0.1, step: 0.001 });
+      check(near(last(c, 't_entry'), 58500.1, 1e-12) && near(last(c, 'k_tgtPx'), L ? 60000 : 57000, 1e-12) && near(last(c, 't_stop'), L ? 57000 : 60000.1, 1e-12),
+        `O8 ${dir.toLowerCase()}: on a 0.1 tick, half a tick rounds up for the entry and the target (${last(c, 't_entry')} / ${last(c, 'k_tgtPx')}), and the stop still goes away from the entry (${last(c, 't_stop')})`);
+    }
     // On-tick prices are not moved by the conservative rounding.
     const on = await go(bars, { entry: 60000, stop: 58000.5, tick: 0.5 });
     check(last(on, 't_stop') === 58000.5, 'O8 a stop already on the tick is left where it is');
@@ -455,7 +490,11 @@ export async function planChecks() {
     }
   }
 
-  // =========================================================== alert state ==
+  await settleV8();
+}
+
+// =========================================================== alert state ====
+export async function planAlertChecks() {
   section('PLAN ALERTS — history to realtime, timing, and once per level');
   {
     // ALREADY THROUGH AT LOAD. History closes below the stop; the realtime bar
@@ -512,29 +551,32 @@ export async function planChecks() {
     // ONCE PER LEVEL in a realtime stream: the stop is crossed on three
     // realtime bars; one message, two suppressions.
     const osc = [...flat(1000, WARM), [1000, 1010, 940, 1000], [1000, 1010, 945, 1000], [1000, 1010, 948, 1000]];
-    const o1 = await go(osc, { entry: 1000, stop: 950, stage: 'Active', alerts: true, rtFrom: WARM }, { alertMode: 'historical' });
+    const o1 = await go(osc, { entry: 1000, stop: 950, stage: 'Active', alerts: true, rtFrom: WARM - 1 }, { alertMode: 'historical' });
     check(planMsgs(o1).length === 1 && last(o1, 't_alFire') === 1 && last(o1, 't_alSup') === 2, `price oscillating across an unchanged stop alerts once (${planMsgs(o1).length} sent, ${last(o1, 't_alSup')} suppressed)`);
     // A different level later is a different message.
     const seq = [...flat(1000, WARM), [1000, 1060, 990, 1050], [1050, 1110, 1040, 1100], [1100, 1105, 940, 945]];
-    const o2 = await go(seq, { entry: 1000, stop: 950, stage: 'Active', alerts: true, alertR: true, rtFrom: WARM }, { alertMode: 'historical' });
+    const o2 = await go(seq, { entry: 1000, stop: 950, stage: 'Active', alerts: true, alertR: true, rtFrom: WARM - 1 }, { alertMode: 'historical' });
     const m2 = planMsgs(o2);
     check(m2.length === 3 && /^[^|]*1R crossed/.test(m2[0]) && /Target crossed/.test(m2[1]) && /Stop crossed/.test(m2[2]) && !/ORDER UNKNOWN/.test(m2.join('')),
       `1R, then the target, then the stop on three bars are three messages in that order (${m2.length})`);
 
     // TIMING. The last bar is made genuinely unconfirmed by ending the series in
-    // the current 4H slot, so its close time is in the future.
+    // the current 4H slot, so its close time is in the future. It OPENED AFTER THE
+    // LOAD (the script loads on the flat bar before it), so its wick is something
+    // that happened while the alert was running. The same wick on the bar the
+    // script loaded on is planLoadChecks.
     const nowSlot = Math.floor(Date.now() / H4) * H4;
     const wick = [...flat(1000, WARM), [1000, 1010, 940, 1000]];
     const t0 = nowSlot - (wick.length - 1) * H4;
     const closeMode = await go(wick, { entry: 1000, stop: 950, stage: 'Active', alerts: true }, { t0 });
-    check(planMsgs(closeMode).length === 0, 'BAR CLOSE (default): a forming bar that has wicked through the stop sends nothing yet');
+    check(planMsgs(closeMode).length === 0, 'BAR CLOSE (default): a forming bar that opened after the load and has wicked through the stop sends nothing yet');
     const tickMode = await go(wick, { entry: 1000, stop: 950, stage: 'Active', alerts: true, intrabar: true }, { t0 });
-    check(planMsgs(tickMode).length === 1 && /intrabar$/.test(planMsgs(tickMode)[0]), 'INTRABAR: the same forming bar alerts as soon as the level trades');
+    check(planMsgs(tickMode).length === 1 && /intrabar$/.test(planMsgs(tickMode)[0]), 'INTRABAR: the same forming bar, opened after the load, alerts as soon as the level trades');
     const closed = await go(wick, { entry: 1000, stop: 950, stage: 'Active', alerts: true });
     check(planMsgs(closed).length === 1 && /bar close$/.test(planMsgs(closed)[0]), 'BAR CLOSE: once that bar has closed, the wick IS reported — a stop order would have filled on it');
     check(/alertWhen = input\.string\(AL_CLOSE,/.test(RAW), 'bar close is the default timing');
 
-    // STRUCTURE the offline runtime cannot execute tick by tick.
+    // STRUCTURE. What these declarations do between ticks is run in planLoadChecks.
     const LATCHES = ['sentEntry', 'sentStop', 'sentTgt', 'sentR1', 'sentR2', 'sentR3'];
     check(LATCHES.every((n) => new RegExp(`^varip bool ${n}\\s+= false$`, 'm').test(RAW)),
       'all six once-per-level latches are varip, so a realtime rollback cannot re-arm them between ticks');
@@ -546,27 +588,123 @@ export async function planChecks() {
     check(/ALERTS \|/.test(panel(closed)) && /recreate the alert after ANY change/.test(panel(closed)), 'the panel tells the user to recreate the alert after any change');
     check(!/MAX LOSS/i.test(body), 'the words "max loss" appear nowhere in the script');
     check(/a gap or slippage loses more/.test(panel(closed)) && /excl\. funding/.test(panel(closed)), 'the panel says a stop can fill worse than its price, and that funding is not included');
-    note('NOT VERIFIED OFFLINE: tick-by-tick rollback on a realtime bar, and delivery by a server-side alert. See TRADINGVIEW-VALIDATION.md.');
+    note('NOT VERIFIED OFFLINE: delivery by a server-side alert. See TRADINGVIEW-VALIDATION.md.');
   }
 
-  // ============================================================ row budget ==
-  // The panel is a table declared with TBL_ROWS rows; a row written past the end
-  // is silently dropped, and the first to go is the closing disclaimer. Measured
-  // on the committed dataset at its busiest bar, with a full plan, margin and
-  // alerts on and every warning showing.
-  //
-  // Detailed must fit. Debug with all four adapters already ran to 81 rows before
-  // the position and alert fields existed — a standing overflow that is not this
-  // change's to fix — so it is held at 81: a row added to the plan block from now
-  // on fails here instead of pushing more of the panel off the end.
-  // LET V8 FINISH BEFORE THE RUNNER EXITS. This section compiles the whole
-  // script some two hundred times, and V8 baseline-compiles the newest of those
-  // on a background thread. If the runner calls process.exit() while that thread
-  // is waiting for a garbage collection only the main thread can perform, the
-  // main thread — now blocked joining it — never performs it, and the process
-  // prints its summary and hangs for ever. Seen in a stack sample:
-  // BaselineBatchCompilerJob → CollectionBarrier::AwaitCollectionBackground on
-  // the worker, WorkerThreadsTaskRunner::Shutdown → uv_thread_join on main.
-  // Returning to the event loop for a moment lets the pending collection run.
-  await new Promise((r) => setTimeout(r, 1000));
+  await settleV8();
+}
+
+// ==================================================== load, ticks, rollback ==
+// Several updates of one bar, with rollback — see runLive. `load` is the forming
+// bar as it was when the script loaded; its wicks are from before that.
+export async function planLoadChecks() {
+  section('PLAN ALERTS — the bar the script loaded on, tick by tick');
+  // How the runtime may show the forming bar at the load: run as history first
+  // (what TradingView documents), or not seen until its first realtime update.
+  const HOWS = ['seen as history', 'first seen live'];
+  const live = async (hist, load, ticks, o, how = HOWS[0], onTick) => {
+    const slot = Math.floor(Date.now() / H4) * H4;
+    const row = (b, k) => mk([b], slot + k * H4)[0];
+    const past = mk(hist, slot - hist.length * H4);
+    const first = how === HOWS[0] ? [] : [{ row: row(load, 0) }];
+    const c = await runLive(how === HOWS[0] ? [...past, row(load, 0)] : past,
+      [...first, ...ticks.map(({ b, k = 0, ...t }) => ({ row: row(b, k), ...t }))], { source: build({ alerts: true, ...o }), onTick: onTick && ((c, i) => onTick(c, i - first.length)) });
+    const sent = c.sent.slice(first.length).map((m) => m.filter((x) => / · (PLANNING|ACTIVE) · /.test(x)));
+    return { c, sent, n: sent.map((m) => m.length).join(','), early: c.sent.slice(0, first.length).flat().length };
+  };
+  const H = flat(60000, WARM, 50);
+  const long = { entry: 60000, stop: 59000, stage: 'Active' }, short = { dir: 'Short', entry: 60000, stop: 61000, stage: 'Active' };
+  // [name, settings, load bar with the old wick, a price through the level, a later bar that gaps over it, message]
+  const up = [60000, 61200, 59950, 60300], dn = [60000, 60050, 58800, 59700];
+  const CASES = [
+    ['long, stop 59000', long, [60000, 60250, 58500, 60200], 58900, [58800, 58900, 58700, 58850], /Stop crossed at 59000/],
+    ['short, stop 61000', short, [60000, 61500, 59750, 59800], 61100, [61200, 61300, 61100, 61150], /Stop crossed at 61000/],
+    ['long, stop moved to 60500', { ...long, curStop: 60500, hist: 60800 }, [60800, 61050, 60200, 61000], 60400, [60300, 60350, 60250, 60300], /Stop crossed at 60500/],
+    ['short, stop moved to 59500', { ...short, curStop: 59500, hist: 59200 }, [59200, 59800, 58950, 59000], 59600, [59700, 59750, 59650, 59700], /Stop crossed at 59500/],
+    ['long, target 61000', { ...long, target: 61000 }, up, 61100, [61300, 61400, 61250, 61300], /Target crossed at 61000/],
+    ['short, target 59000', { ...short, target: 59000 }, dn, 58900, [58700, 58750, 58600, 58700], /Target crossed at 59000/],
+    ['long, 1R/2R/3R', { ...long, target: 70000, alertR: true }, [60000, 63200, 59950, 60300], 63100, [63300, 63400, 63250, 63300], /1R crossed at 61000.*2R crossed at 62000.*3R crossed at 63000/],
+    ['short, 1R/2R/3R', { ...short, target: 50000, alertR: true }, [60000, 60050, 56800, 59700], 56900, [56700, 56750, 56600, 56700], /1R crossed at 59000.*2R crossed at 58000.*3R crossed at 57000/],
+    ['planning, entry 60500 above price', { entry: 60500, stop: 59000 }, [60000, 60700, 59950, 60200], 60600, [60800, 60900, 60750, 60800], /Entry crossed at 60500/],
+    ['planning, entry 59500 below price', { dir: 'Short', entry: 59500, stop: 61000 }, [60000, 60050, 59300, 59800], 59400, [59200, 59250, 59100, 59200], /Entry crossed at 59500/],
+  ];
+  for (const [name, { hist, ...o }, load, thru, gap, re] of CASES) for (const intrabar of [false, true]) {
+    const h = hist ? flat(hist, WARM, 50) : H, when = intrabar ? 'intrabar' : 'bar close', at = (c) => [...load.slice(0, 3), c];
+    for (const how of HOWS) {
+      // The old wick is on the bar at every update and at its close; then a new bar gaps over the level.
+      const r = await live(h, load, [{ b: load }, { b: load, confirmed: true }, { b: gap, k: 1, isnew: true }, { b: gap, k: 1, confirmed: true }], { ...o, intrabar }, how);
+      const m = r.sent.flat().join('');
+      check(r.early === 0 && r.n === (intrabar ? '0,0,1,0' : '0,0,0,1') && re.test(m) && (/gapped through/.test(m) || /1R/.test(m)),
+        `${when} · ${name} · ${how}: a wick from before the load sends nothing, the next bar's gap is sent once (${r.early ? 'sent at load; ' : ''}${r.n})`);
+    }
+    const r = await live(h, load, [{ b: load }, { b: at(thru) }, { b: load }, { b: at(thru) }, { b: load, confirmed: true }], { ...o, intrabar });
+    const m = r.sent.flat().join('');
+    check(r.n === (intrabar ? '0,1,0,0,0' : '0,0,0,0,1') && re.test(m) && !/gapped/.test(m), `${when} · ${name}: traded through AFTER the load, inside the old wick, and back — sent once (${r.n})`);
+  }
+
+  // THROUGH AT THE LOAD, though the last bar before it closed inside.
+  for (const intrabar of [false, true]) for (const how of HOWS) for (const L of [true, false]) {
+    const m = (b) => (L ? b : [120000 - b[0], 120000 - b[2], 120000 - b[1], 120000 - b[3]]);
+    const o = { ...(L ? long : short), intrabar }, load = m([60000, 60050, 58700, 58800]);
+    const tag = `${intrabar ? 'intrabar' : 'bar close'} · ${L ? 'long 58800 under a 59000' : 'short 61200 over a 61000'} stop at the load · ${how}`;
+    const back = m([60000, 60250, 58700, 60200]), again = m([60200, 60250, 58850, 58900]);
+    let said = false;
+    const r = await live(H, load, [{ b: load }, { b: back, confirmed: true }, { b: again, k: 1, isnew: true }, { b: again, k: 1, confirmed: true }], o, how,
+      (c, i) => { if (i === 0) said = last(c, 'k_preStop') === 1 && /already through the stop when this loaded/.test(panel(c)); });
+    check(r.sent[0].length + r.early === 0 && said, `${tag}: nothing sent, and the panel says so`);
+    check(r.n === (intrabar ? '0,0,1,0' : '0,0,0,1') && last(r.c, 'k_preStop') === 0, `${tag}: after a close back inside the next crossing is sent once (${r.n})`);
+  }
+  // The same for the target and the R ladder, all four behind price at the load.
+  for (const intrabar of [false, true]) for (const L of [true, false]) {
+    const m = (b) => (L ? b : [120000 - b[0], 120000 - b[2], 120000 - b[1], 120000 - b[3]]);
+    const o = { ...(L ? long : short), target: L ? 61500 : 58500, alertR: true, intrabar }, load = m([60000, 63200, 59950, 63100]);
+    const back = m([60000, 63200, 59950, 60200]), again = m([60200, 63200, 60100, 63100]);
+    const r = await live(H, load, [{ b: load }, { b: load }, { b: back, confirmed: true }, { b: again, k: 1, isnew: true }, { b: again, k: 1, confirmed: true }], o);
+    check(r.n === (intrabar ? '0,0,0,1,0' : '0,0,0,0,1') && /Target crossed.*1R crossed.*2R crossed.*3R crossed/.test(r.sent.flat()[0]),
+      `${intrabar ? 'intrabar' : 'bar close'} · ${L ? 'long' : 'short'}: target and 1R/2R/3R already behind price at the load send nothing until a close back inside, then once (${r.n})`);
+  }
+  {
+    const load = [58800, 60250, 58700, 60200], h = [...H, [60000, 60010, 58700, 58800]];
+    for (const how of HOWS) {
+      const r = await live(h, load, [{ b: load, confirmed: true }], long, how);
+      check(r.sent.flat().length + r.early === 0 && last(r.c, 'k_preStop') === 0, `the last bar closed through the stop but price is back inside at the load · ${how}: not flagged, nothing sent`);
+    }
+  }
+
+  // BETWEEN THE LOAD AND THE FIRST UPDATE, and between two updates.
+  for (const L of [true, false]) {
+    const m = (b) => (L ? b : [120000 - b[0], 120000 - b[2], 120000 - b[1], 120000 - b[3]]);
+    const o = { ...(L ? long : short), intrabar: true }, dir = L ? 'long' : 'short', load = m([60000, 60250, 58500, 60200]);
+    const a = await live(H, load, [{ b: m([60000, 60250, 58500, 58900]) }], o);
+    check(a.n === '1' && last(a.c, 'k_preStop') === 0, `${dir}: inside at the load and through on the first update — a crossing, not "already through" (${a.n})`);
+    const b = await live(H, load, [{ b: load }, { b: m([60000, 60250, 58300, 60100]) }], { ...o, stop: L ? 58400 : 61600 });
+    check(b.n === '0,1', `${dir}: the bar makes a new extreme through the stop between two updates and is back inside — sent (${b.n})`);
+    const c = await live(H, load, [{ b: m([58800, 58900, 58700, 58850]), k: 1, isnew: true }], o);
+    check(c.n === '1' && /gapped through/.test(c.sent[0][0]), `${dir}: no update until the next bar opens, gapped over the stop — sent (${c.n})`);
+  }
+
+  // ON THE MANUAL ENTRY AT THE LOAD.
+  {
+    const o = { entry: 60500, stop: 59000, intrabar: true }, load = [60000, 60700, 59950, 60500], at = (c) => ({ b: [...load.slice(0, 3), c] });
+    const a = await live(H, load, [at(60500), at(60550), at(60500), at(60520)], o);
+    check(a.n === '0,0,0,0', `price on the manual entry at the load, then only above it: not a crossing (${a.n})`);
+    const b = await live(H, load, [at(60500), at(60550), at(60450), at(60550)], o);
+    check(b.n === '0,0,1,0', `...then through to the other side: sent once (${b.n})`);
+  }
+
+  // ONCE PER LEVEL ACROSS ROLLBACKS. A bar that opened after the load, updated
+  // again and again with every level inside its range. Each latch must survive the
+  // rollback before the next update; declared `var`, it re-sends on every one.
+  {
+    const quiet = [60000, 60050, 59950, 60000], bars = (...b) => b.map((x, i) => ({ b: x, k: 1, isnew: i === 0 }));
+    const O = { ...long, target: 60800, alertR: true, intrabar: true };
+    const a = await live(H, quiet, bars([60000, 60850, 59990, 60850], [60000, 61100, 59990, 60000], [60000, 62100, 59990, 60000], [60000, 63100, 59990, 60000], [60000, 63100, 58900, 58900], [60000, 63100, 58900, 60000], [60000, 63100, 58900, 58900]), O);
+    const one = ['Target', '1R', '2R', '3R', 'Stop'];
+    check(a.n === '1,1,1,1,1,0,0' && one.every((w, i) => a.sent[i][0].includes(`${w} crossed`) && one.every((v, j) => j === i || !a.sent[i][0].includes(`${v} crossed`))),
+      `one bar, seven updates: target, 1R, 2R, 3R and stop are each sent on the update that crossed them and never again (${a.n})`);
+    const e = await live(H, quiet, bars([60000, 60600, 59990, 60600], [60000, 60600, 59990, 60400], [60000, 60600, 59990, 60600]), { entry: 60500, stop: 59000, intrabar: true });
+    check(e.n === '1,0,0', `one bar, three updates across the manual entry: sent once (${e.n})`);
+  }
+  note('Rollback is modelled from its documentation, not recorded from TradingView. See TRADINGVIEW-VALIDATION.md.');
+  await settleV8();
 }

@@ -244,7 +244,7 @@ showMa    = input.bool(false, "Daily 200MA", group = G_UI, tooltip = "Off by def
 G_ALERT = "Plan alerts"
 AL_CLOSE = "Bar close (confirmed)"
 AL_TICK  = "Intrabar (as price trades)"
-alertsOn = input.bool(false, "Enable plan alerts", group = G_ALERT, tooltip = "PLANNING alerts when price crosses your MANUAL entry. An entry that follows the market, and an ATR stop, never alert. ACTIVE alerts when price crosses your current stop or your target, gaps included.\n\nCreate the alert on the indicator with 'Any alert() function call'.\n\nRECREATE IT AFTER ANY CHANGE. TradingView runs an alert on a copy of these settings taken when the alert was created. Changing direction, entry, stop, quantity or anything else here changes the chart and NOT the running alert. Every message carries direction, entry, stop and quantity so a stale alert can be recognised.\n\nNothing on historical bars fires or is remembered. If price is already through the stop when the script loads, the panel says so and no alert is sent for it — until a bar closes back on the other side, after which the next crossing alerts as usual.")
+alertsOn = input.bool(false, "Enable plan alerts", group = G_ALERT, tooltip = "PLANNING alerts when price crosses your MANUAL entry. An entry that follows the market, and an ATR stop, never alert. ACTIVE alerts when price crosses your current stop or your target, gaps included.\n\nCreate the alert on the indicator with 'Any alert() function call'.\n\nRECREATE IT AFTER ANY CHANGE. TradingView runs an alert on a copy of these settings taken when the alert was created. Changing direction, entry, stop, quantity or anything else here changes the chart and NOT the running alert. Every message carries direction, entry, stop and quantity so a stale alert can be recognised.\n\nNothing on historical bars fires or is remembered. If price is already through the stop when the script loads, the panel says so and no alert is sent for it — until a bar closes back on the other side, after which the next crossing alerts as usual. On the bar that was already forming when the script loaded, only what trades after loading counts: an earlier wick on that bar is not reported.")
 alertWhen = input.string(AL_CLOSE, "  Alert timing", options = [AL_CLOSE, AL_TICK], group = G_ALERT, active = alertsOn, tooltip = "Bar close (default): a level is checked once, when the bar closes, against the bar's whole range. A wick through the level counts and is reported at that close — up to one bar late, never repainted, and a stop and target in one bar arrive as one message.\n\nIntrabar: fires on the first tick that trades at or through the level, once per level. A wick counts the moment it happens.\n\nBar close is the default because the alert is a notification, not the stop itself — your stop order on the exchange is what protects the position — and a confirmed bar is the only timing whose behaviour is the same on every tick feed.")
 alertR   = input.bool(false, "  Also alert at 1R / 2R / 3R", group = G_ALERT, active = alertsOn, tooltip = "Off by default: three extra levels is three times the noise, and the target alert already covers the exit you planned.")
 
@@ -1549,7 +1549,9 @@ planActive = planOn and posOpen
 // never pushed a whole tick further.
 mtick = syminfo.mintick
 tickOK = not na(mtick) and mtick > 0
-rt(p)   => na(p) or not tickOK ? p : math.round(p / mtick) * mtick
+// Half a tick goes up, always. p / mtick lands a hair under .5 as often as on it
+// (57999.95 / 0.1 is 579999.4999…), so the same nudge as below is applied.
+rt(p)   => na(p) or not tickOK ? p : math.floor(p / mtick + 0.5 + 1e-9) * mtick
 rtDn(p) => na(p) or not tickOK ? p : math.floor(p / mtick + 1e-9) * mtick
 rtUp(p) => na(p) or not tickOK ? p : math.ceil(p / mtick - 1e-9) * mtick
 // A stop is rounded to the side that is WORSE for the position — down for a
@@ -1769,6 +1771,10 @@ liqWarn = levOn and not na(liqPx) and (isLong ? stopNow <= liqPx : stopNow >= li
 //     panel and is not a new event — until a realtime bar CLOSES back on the
 //     untouched side. Then it is an ordinary level again, and the next crossing
 //     is sent once.
+//  7. The bar that was already forming when the script loaded is judged only on
+//     what trades after the load. Its high and low also hold what happened before
+//     anyone was watching, and a wick from then is not news. A bar that opens
+//     later is judged on its whole range, gaps included.
 //
 // alStat: [0] messages sent, [1] crossings suppressed by the once-per-level latch.
 var array<int> alStat = array.new_int(2, 0)
@@ -1790,27 +1796,66 @@ alHead  = AL_HEAD + stgTxt + " · " + dirTxt + " · "
 alPlanning = alertsOn and planOK and not planActive and not entryLive
 alLive     = alertsOn and planOK and planActive
 
+// THE LOAD. On loading, the script runs once over every bar it can see, the
+// forming one included, and that run counts as history. So the last historical run
+// holds the price at the load, and the range the forming bar already had by then.
+// varip throughout: the forming bar is executed again on every update, and a `var`
+// would be rolled back to the bar before it.
+varip int   loadT   = na        // the bar the script loaded on
+varip int   loadAt  = na        // the clock at the load
+varip float loadPx  = na
+varip float loadLo  = na
+varip float loadHi  = na
+varip float postLo  = na        // lowest and highest price traded since the load
+varip float postHi  = na
+varip bool  rtSeen  = false
+// Should the first realtime update be of a bar history never ran, it is taken as
+// the load itself unless that bar plainly opened afterwards: reporting an old wick
+// as a new crossing is the worse mistake.
+alLate = alRT and not rtSeen and time != loadT and not (barstate.isnew and time > loadAt)
+alLoad = not alRT or alLate
+if alLoad
+    loadT  := time
+    loadAt := timenow
+    loadPx := close
+    loadLo := low
+    loadHi := high
+    postLo := close
+    postHi := close
+if alRT
+    rtSeen := true
+alLoadBar = alRT and time == loadT
+if alLoadBar
+    // A low under the low at the load was made after it, even if no update was seen
+    // at that price. A price skipped between updates INSIDE the old range cannot be
+    // recovered: the bar does not say when it traded.
+    postLo := math.min(postLo, low < loadLo ? low : close)
+    postHi := math.max(postHi, high > loadHi ? high : close)
+barLo = alLoadBar ? postLo : low
+barHi = alLoadBar ? postHi : high
+
 // Adverse: at or beyond the level on the losing side. Favourable: the mirror.
 // One-sided on purpose — low <= stop is true for a gap straight through it.
-advHit(lvl) => not na(lvl) and (isLong ? low <= lvl : high >= lvl)
-favHit(lvl) => not na(lvl) and (isLong ? high >= lvl : low <= lvl)
+advHit(lvl) => not na(lvl) and (isLong ? barLo <= lvl : barHi >= lvl)
+favHit(lvl) => not na(lvl) and (isLong ? barHi >= lvl : barLo <= lvl)
 advPast(lvl, p) => not na(lvl) and (isLong ? p <= lvl : p >= lvl)
 favPast(lvl, p) => not na(lvl) and (isLong ? p >= lvl : p <= lvl)
-// The bar opened already through the level: the level was never traded at.
-advGap(lvl) => advPast(lvl, open) and lvl != open
-favGap(lvl) => favPast(lvl, open) and lvl != open
+// The bar opened already through the level: the level was never traded at. Not
+// said of the load bar, whose open is from before the script was running.
+advGap(lvl) => not alLoadBar and advPast(lvl, open) and lvl != open
+favGap(lvl) => not alLoadBar and favPast(lvl, open) and lvl != open
 gapTxt(g) => g ? " (gapped through, opened " + px(open) + ")" : ""
 
-// ALREADY THROUGH AT LOAD. Where the last HISTORICAL close left price relative to
-// each exit. A level already through is shown on the panel and sends nothing: it
-// did not just happen. History only ever SETS these flags. A realtime bar only
-// ever CLEARS them, at its close, at the foot of this section.
-var bool preStop = false
-var bool preTgt  = false
-var bool preR1   = false
-var bool preR2   = false
-var bool preR3   = false
-if not alRT
+// ALREADY THROUGH AT LOAD. Where the price at the load stands relative to each
+// exit. A level already through is shown on the panel and sends nothing: it did
+// not just happen. After the load a realtime bar only ever CLEARS these flags, at
+// its close, at the foot of this section.
+varip bool preStop = false
+varip bool preTgt  = false
+varip bool preR1   = false
+varip bool preR2   = false
+varip bool preR3   = false
+if alLoad
     preStop := planOK and planActive and advPast(stopNow, close)
     preTgt  := planOK and planActive and tgtOK and favPast(tgtPx, close)
     preR1   := planOK and planActive and favPast(r1, close)
@@ -1830,8 +1875,11 @@ varip bool sentR2    = false
 varip bool sentR3    = false
 
 // The entry is crossed from either side, so the gap test uses the previous close.
-prevC   = nz(close[1], open)
-hitEntry = alPlanning and alEval and math.min(low, prevC) <= entryPx and math.max(high, prevC) >= entryPx
+// On the load bar the range since the load already starts at the price then. If
+// that price WAS the entry, only trading on both sides of it is a crossing.
+prevC    = alLoadBar ? loadPx : nz(close[1], open)
+onEntry  = alLoadBar and loadPx == entryPx
+hitEntry = alPlanning and alEval and (onEntry ? barLo < entryPx and barHi > entryPx : math.min(barLo, prevC) <= entryPx and math.max(barHi, prevC) >= entryPx)
 hitStop  = alLive and alEval and not preStop and advHit(stopNow)
 hitTgt   = alLive and alEval and tgtOK and not preTgt and favHit(tgtPx)
 hitR1    = alLive and alEval and alertR and not preR1 and favHit(r1)
@@ -1852,7 +1900,7 @@ alDup    = (hitEntry and sentEntry ? 1 : 0) + (hitStop and sentStop ? 1 : 0) + (
 alJoin(acc, use, txt) => not use ? acc : acc == "" ? txt : acc + " + " + txt
 alQty  = na(qty) ? "n/a" : str.tostring(qty, "#.########") + " " + syminfo.basecurrency
 alBody = alJoin("", newStop, "Stop crossed at " + px(stopNow) + gapTxt(advGap(stopNow)) + " · est. " + susd(stopPnl) + " if filled there")
-alBody := alJoin(alBody, newEntry, "Entry crossed at " + px(entryPx) + gapTxt(math.min(open, prevC) < entryPx and math.max(open, prevC) > entryPx))
+alBody := alJoin(alBody, newEntry, "Entry crossed at " + px(entryPx) + gapTxt(not alLoadBar and math.min(open, prevC) < entryPx and math.max(open, prevC) > entryPx))
 alBody := alJoin(alBody, newTgt, "Target crossed at " + px(tgtPx) + gapTxt(favGap(tgtPx)) + " · " + rAbs(tgtGrossR) + " gross, " + rAbs(tgtNetR) + " net")
 alBody := alJoin(alBody, newR1, "1R crossed at " + px(r1))
 alBody := alJoin(alBody, newR2, "2R crossed at " + px(r2))
@@ -1885,8 +1933,8 @@ if alDup > 0
 // Done AFTER the crossings above were judged, so the recovering bar — whose own
 // range still reaches through the level — sends nothing itself. Only a close
 // counts, in both timings: a forming bar that pokes back inside and falls out
-// again has recovered nothing. Writing a `var` here is safe because the closing
-// tick is the one execution whose values are kept.
+// again has recovered nothing. The closing tick is the bar's last execution,
+// so what it writes is what the next bar starts from.
 if alRT and barstate.isconfirmed
     preStop := preStop and advPast(stopNow, close)
     preTgt  := preTgt and favPast(tgtPx, close)
