@@ -559,6 +559,22 @@ export async function planAlertChecks() {
       check(['t_qty', 't_actRisk', 't_bePx', 't_stop', 't_target'].every((k) => last(ns, k) === last(std, k)), `${dir} ${stage}, non-standard chart: size, risk and levels from the typed prices are unchanged`);
     }
 
+    // ...and no quantity comes from a synthetic price: the market price as entry, or an
+    // ATR stop. Both levels typed is the one way to size there (checked above).
+    for (const dir of ['Long', 'Short']) for (const mode of ['Decision', 'Detailed']) {
+      const typed = { dir, mode, entry: 1000, stop: dir === 'Long' ? 950 : 1050, alerts: true };
+      for (const [why, o, from] of [
+        ['ATR stop, typed entry', { ...typed, atr: true }, 'an ATR stop'],
+        ['market entry, typed stop', { ...typed, entry: 0 }, 'the market price'],
+        ['market entry, ATR stop', { ...typed, entry: 0, atr: true }, 'the market price or an ATR stop'],
+      ]) {
+        const ns = await go(flat(1000, WARM), { ...o, nonStd: true }), std = await go(flat(1000, WARM), o), p = panel(ns);
+        check(['t_qty', 't_actRisk', 't_bePx', 't_target'].every((k) => !Number.isFinite(last(ns, k))) && bser(ns, 'planFatal').at(-1) === 1 && !/^(SIZE|LOSS AT STOP) \|/m.test(p)
+          && p.includes(`nothing is sized from ${from}. Switch to a normal candle chart, or type both entry and stop.`) && last(std, 't_qty') > 0,
+          `${dir} ${mode}, non-standard chart, ${why}: not sized, with the reason and what to do; sized on a normal chart`);
+      }
+    }
+
     // HISTORY NEVER COUNTS. 30 historical bars cross the stop and the target
     // repeatedly; the counters stay at zero until realtime starts.
     const churn = [...flat(1000, WARM), ...Array.from({ length: 30 }, (_, i) => (i % 2 ? [1000, 1110, 990, 1000] : [1000, 1010, 940, 1000]))];

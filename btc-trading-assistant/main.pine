@@ -1597,7 +1597,9 @@ stopPx    = rtStop(posPx(atrStopOn ? autoStop : stopIn))
 needFill = planOn and posOpen and (na(entryPx) or not (fillQtyIn > 0))
 needStop = planOn and not needFill and not na(entryPx) and na(stopPx)
 
-blkChart  = not stdChart and entryLive
+// On a non-standard chart the market price and the chart ATR are both synthetic,
+// and a size worked out from either is a real quantity from an imaginary price.
+blkChart  = not stdChart and (entryLive or atrStopOn)
 blkInstr  = not linearOK
 planFatal = planOn and (blkChart or blkInstr)
 
@@ -2206,7 +2208,7 @@ stepTxt    = planActive ? "actual" : not stepKnown ? "STEP UNKNOWN · unrounded"
 STOP_CAVEAT = "if filled at the stop · a gap or slippage loses more"
 tooSmallTxt = "BELOW MINIMUM ORDER · this risk sizes to " + qtyFmt(qtyIdeal) + ", the smallest order is " + qtyFmt(qtyStep) + " · cannot be placed"
 tgtWrongTxt = "wrong side · must be " + (isLong ? "above" : "below") + " entry for a " + (isLong ? "long" : "short")
-alertTxt    = not alertsOn ? "" : alPlanning or alLive ? "ALERTS ON · " + (alIntrabar ? "intrabar" : "bar close") + " · recreate the alert after ANY change here" : "ALERTS IDLE · " + (not planOK ? "the plan is not complete" : not stdChart ? "none are sent on a non-standard chart" : "a market-following entry is never alerted")
+alertTxt    = not alertsOn ? "" : alPlanning or alLive ? "ALERTS ON · " + (alIntrabar ? "intrabar" : "bar close") + " · recreate the alert after ANY change here" : "ALERTS IDLE · " + (not stdChart ? "none are sent on a non-standard chart" : not planOK ? "the plan is not complete" : "a market-following entry is never alerted")
 preTxt      = preStop ? "Price was already through the stop when this loaded — no alert was sent. It re-arms when a bar closes back inside the stop." : ""
 toStopTxt   = na(toStopR) ? "n/a" : toStopR > 0 ? rAbs(toStopR) : "THROUGH by " + rAbs(-toStopR)
 toTgtTxt    = na(toTargetR) ? "n/a" : toTargetR > 0 ? rAbs(toTargetR) : "REACHED · " + rAbs(-toTargetR) + " past"
@@ -2226,7 +2228,7 @@ tgtRTxt    = not tgtOK ? "" : "Gross " + rAbs(tgtGrossR) + " · Net " + rAbs(tgt
 tgtRShort  = not tgtOK ? "" : rAbs(tgtGrossR) + (na(tgtNetR) or tgtGrossR - tgtNetR < 0.10 ? "" : " · net " + rAbs(tgtNetR))
 costTxt    = na(costStop) ? "" : rAbs(costLoadR)
 instrTxt   = "Non-linear instrument — sizing assumes one quote unit per unit of price. Point value " + str.tostring(pointVal, "#.####") + "."
-chartTxt   = "Non-standard chart type. Its prices are synthetic — " + (blkChart ? "type a manual entry price to size from a real one." : "live P&L and distances are not shown, and no plan alert is sent.")
+chartTxt   = "Non-standard chart type. Its prices are synthetic — " + (blkChart ? "nothing is sized from " + (entryLive and atrStopOn ? "the market price or an ATR stop" : entryLive ? "the market price" : "an ATR stop") + ". Switch to a normal candle chart, or type both entry and stop." : "live P&L and distances are not shown, and no plan alert is sent.")
 blockTxt   = blkInstr ? instrTxt : blkChart ? chartTxt : ""
 
 // THE STATEMENT, last on the panel in every mode. The studies in research/ found
