@@ -9,9 +9,19 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  # In parallel, because one job takes longer than the 15 minutes a check may take.
+  # tests/run-section.test.mjs checks that every Pine section is in one group here.
+  group:
+    name: ${{ matrix.name }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: pine plan and panel, run: node tests/run.mjs --group=1 }
+          - { name: pine market context, run: node tests/run.mjs --group=2 }
+          - { name: collector, run: npm run test:collector }
     defaults:
       run:
         working-directory: btc-trading-assistant
@@ -25,4 +35,18 @@ jobs:
       - run: npm ci --ignore-scripts
       # Offline from here on: the dataset is the committed synthetic one, and
       # no step downloads market data.
-      - run: npm test
+      - run: ${{ matrix.run }}
+
+  # The one check to look at. Runs whatever happened above, and passes only if
+  # every group passed: failed, cancelled and skipped are all something else.
+  test:
+    needs: group
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULT: ${{ needs.group.result }}
+        run: |
+          echo "groups: $RESULT"
+          [ "$RESULT" = success ]
