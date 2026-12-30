@@ -9,7 +9,7 @@ import {
   plannerChecks, alertChecks, drawingChecks, uxChecks, geometryChecks,
   scaleAlignmentChecks,
 } from './main.test.mjs';
-import { planChecks } from './plan.test.mjs';
+import { planChecks, planAlertChecks, planLoadChecks } from './plan.test.mjs';
 import { contextChecks } from './context.test.mjs';
 
 // In run order.
@@ -17,7 +17,8 @@ const SECTIONS = {
   datasetChecks, sourceChecks, differential, tieDifferential, plannerDifferential,
   timeframeChecks, independenceChecks, dataHonestyChecks, semanticChecks, panelChecks,
   paletteChecks, instrumentChecks, plannerChecks, alertChecks, drawingChecks, uxChecks,
-  geometryChecks, scaleAlignmentChecks, planChecks, contextChecks,
+  geometryChecks, scaleAlignmentChecks, planChecks,
+  planAlertChecks, planLoadChecks, contextChecks,
 };
 
 // `node tests/run.mjs <section>` runs one section and reports to the parent.

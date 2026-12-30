@@ -126,9 +126,9 @@ verified as delivered rather than as spelled in the source.
 | Stage-appropriate | ACTIVE fires on stop or target touches, not on entry |
 | R ladder is opt-in | enabling 1R/2R/3R can only add alerts, never remove one |
 | Messages are **delivered**, not merely spelled | the offline runtime's default `alertMode: "realtime"` silently drops every alert except on the last bar, which is why an earlier suite could only assert that a string existed somewhere in `main.pine`. `run()` now overrides that mode and reads the emitted messages back out of `ctx.alerts`, so what is asserted is what a user would actually receive |
-| ...and their construction is exact | the delivered PLANNING message matches `^BTC Trading Assistant · PLANNING · LONG · Entry touched at [\d,.]+$` in full — product, stage, direction, level type and price. Exit alerts are asserted to name which level was touched (Stop / Target / 1R / 2R / 3R) |
+| ...and their construction is exact | the delivered PLANNING message matches `^BTC Trading Assistant · PLANNING · LONG · Entry crossed at [\d,.]+$` in full — product, stage, direction, level type and price. Exit alerts are asserted to name which level was touched (Stop / Target / 1R / 2R / 3R) |
 | Stage cannot be misread | ACTIVE messages contain `ACTIVE ·`; ACTIVE never delivers an entry alert for a position already taken, and PLANNING never delivers a stop alert for a trade not yet entered. Both asserted against delivered output, not against source text |
-| Confirmed bars only | touches are gated on `barstate.isconfirmed`, so an intrabar wick that closes back inside does not fire |
+| Confirmed bars by default | a level is judged once, when the bar closes, against its whole range — a wick through it counts, at that close. `Intrabar` judges every update instead |
 | v1.0 context alerts | unchanged (`alert.freq_once_per_bar_close`) |
 
 ### Drawing lifecycle
@@ -312,6 +312,37 @@ alternatives are both worse: `scale.none` is the documented *cause* of this
 symptom, and `scale.right` attaches the script to a *new* right scale rather than
 the existing one. There is no Pine API that forces an instance onto the main
 scale, so prevention is a README note, not a code change.
+
+---
+
+## PLAN AND ALERT CORRECTNESS (items 51–67)
+
+The arithmetic and the alert state machine are executed offline on hand-written
+candles (`tests/plan.test.mjs`). Several updates of one bar, with rollback, are
+executed there too (`runLive` in `tests/harness.mjs`), but on a **model** of the
+rollback built from TradingView's documentation: `var` is undone before each
+update, `varip` is kept. The offline runtime performs no type checking and has no
+live feed, so the items below are **not verified** and are not claimed to be.
+
+| # | Check | Why it is here |
+|---|---|---|
+| 51 | **The script compiles in the Pine Editor** with no error and no new warning | The offline runtime does not type-check. This change adds `varip` declarations, new inputs and several functions |
+| 52 | **`syminfo.mincontract` on your perpetual is the order step**, and the planned quantity is a multiple of it. Compare with the exchange's order ticket | It is `na` offline and substituted in tests. The script uses the one reported number as both step and minimum |
+| 53 | **`syminfo.mintick` snaps entry, stop and target**, the stop away from entry, and a price already on the tick does not move | Substituted offline |
+| 54 | **Bar close timing**: create the alert, let price wick through the stop and close back. One message arrives at the bar's close and says `bar close` | Delivery by a server-side alert cannot be exercised offline |
+| 55 | **Intrabar timing**: the message arrives on the first tick through the level and is **not repeated on later ticks of the same bar** | This is the `varip` rollback behaviour. Simulated offline, where declaring any of the six latches `var` re-sends its message on every update; confirm that TradingView keeps `varip` values the same way |
+| 56 | **Intrabar, stop then target in one bar**: two messages, in that order, neither repeated | Simulated offline. Depends on `alert.freq_all` plus the `varip` latches on a live tick stream |
+| 57 | **A level crossed in loaded history alerts on its first realtime crossing** | Simulated offline with the last bar as realtime; confirm on a live chart |
+| 58 | **Price already through the stop when the chart loads**: the panel says so, and no alert arrives. Then let a bar **close** back inside the stop and price break it again: one alert arrives, and the panel line is gone. In Intrabar timing, also confirm that a forming bar trading back inside and out again, without closing inside, does **not** re-arm | Simulated offline. Confirm on a live feed that the re-arm written on the closing tick is still there at the next bar's first tick |
+| 59 | **A stale alert is recognisable**: create an alert, change the stop in the settings, let the OLD level trade. The message shows the old stop and quantity, and the panel shows the reminder to recreate it | The settings snapshot is TradingView's behaviour, documented but not testable offline |
+| 60 | **A gap over the stop** (weekend-gap instrument or a replayed bar) produces `gapped through` | Simulated offline only |
+| 61 | **Estimated liquidation against your exchange's own figure** for the same entry, leverage and isolated margin. Record the difference | The formula ignores fees, funding, tier maintenance amounts and mark price |
+| 62 | **The Decision panel is still readable** with the added rows (`INITIAL RISK`, `AT STOP NOW`, the caveat line, `ALERTS`, and `MARGIN` / `LIQUIDATION` when enabled) at Compact, Normal and Large | Row text is inspected offline; layout is not |
+| 63 | **An old wick on the bar you load on sends nothing**: wait for the forming bar to wick through a price and come back, set the stop there, and create the alert. Nothing arrives, at either timing, including when that bar closes. Then change an unrelated input on the chart: the panel shows no fired alert | The script takes the price at the load from its last historical execution. The documentation shows the forming bar executed as history until its first update; whether the chart **and** the alert server both do that is not confirmed. A chart may also reuse a cached run, whose last price is older than the load |
+| 64 | **What trades after the load still alerts, on that same bar**: with the alert from item 63 running, let price trade through the stop again before the bar closes. One message arrives, without `gapped through` | Depends on `time` naming the same bar in the last historical execution and the first realtime one, and on the `varip` price and range surviving each rollback |
+| 65 | **Loading seconds before a bar opens**: if the next bar gaps over the stop, one message arrives. Loading on a bar's very first tick, already past the stop, shows `already through` instead | If the first realtime update is of a bar history did not run, the script calls it new only when `barstate.isnew` is true **and** the bar's time is after `timenow` at the load. Cached loads could make either wrong; the script then stays silent and shows the panel line |
+| 66 | **Updates can be merged.** On a fast market, compare the messages on the load bar with a lower-timeframe chart | The script reads one price per execution. A new high or low of the bar is caught even if no update was seen at it; a price passed between two updates inside the range the bar had at the load is not |
+| 67 | **Half a tick rounds up** for entry and target on your symbol's tick; the stop still goes away from entry | The tick is substituted offline |
 
 ---
 

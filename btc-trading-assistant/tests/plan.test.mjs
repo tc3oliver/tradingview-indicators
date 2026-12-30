@@ -3,10 +3,708 @@
 // New plan / alert tests go here, not in main.test.mjs, so parallel work does
 // not collide in one file. Same conventions as main.test.mjs: import what you
 // need from ./harness.mjs (and `plan` from ./main.test.mjs), open a `section`,
-// and report through `check`. run.mjs awaits planChecks() once.
+// and report through `check`. run.mjs runs each exported
+// section in its own process: the offline runtime gets slower and larger with
+// every run it has done, so one long section takes far longer than two halves.
+//
+// EVERY BAR IN THIS FILE IS WRITTEN BY HAND. No market data is read: a scenario
+// is a handful of candles whose open, high, low and close are chosen so that
+// exactly one thing happens, and every expected number is derived here from the
+// definition of the quantity — a simulated exit, a rounding rule — never by
+// reading back an intermediate value of the script under test.
 
-import { section } from './harness.mjs';
+import { run, runLive, ser, bser, check, note, section, readTable, RAW, rows, extMaster, enable, wire, asMode } from './harness.mjs';
+import { plan } from './main.test.mjs';
+
+// ------------------------------------------------------------------ bars ----
+const H4 = 4 * 3600_000;
+const T0 = Date.UTC(2021, 0, 1);
+// [open, high, low, close] → one row in the harness's dataset shape. Spot and
+// open interest are constants: nothing here reads the market context.
+const mk = (ohlc, t0 = T0) => ohlc.map(([o, h, l, c], i) => ({
+  t: t0 + i * H4, open: o, high: h, low: l, close: c, volume: 100,
+  spotOpen: o, spotHigh: h, spotLow: l, spotClose: c, spotVolume: 50, oi: 1000, oiValue: 1000 * c,
+}));
+// A quiet bar around p: range p±r, closing at p. ATR(14) needs a few of these.
+const flat = (p, n, r = 50) => Array.from({ length: n }, () => [p, p + r, p - r, p]);
+const WARM = 20;
+
+// ------------------------------------------------------- source helpers -----
+// Lenient on purpose: an input that does not exist is left alone, so this file
+// also runs against a build that predates the input — which is how each
+// regression below was shown to fail before it was fixed.
+const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const num = (src, label, v) => src.replace(new RegExp(`input\\.(float|int)\\([^,]+,\\s*"${esc(label)}"`), (m, t) => `input.${t}(${v}, "${label}"`);
+const bool = (src, label, v) => src.replace(new RegExp(`input\\.bool\\((?:true|false),\\s*"${esc(label)}"`), `input.bool(${v}, "${label}"`);
+const line = (src, name, expr) => src.replace(new RegExp(`^(${name}\\s*)= [^\\n]+$`, 'm'), `$1= ${expr}`);
+// Observation hooks this file needs beyond the shared instrumented build. Added
+// only when the source defines the name, for the same reason as above.
+const HOOKS = ['tgtPx', 'stopNow', 'stopPnl', 'liqPx', 'margin', 'qtyIdeal', 'lossPerUnit'];
+const BOOLS = ['preStop', 'preTgt', 'tgtWrong', 'liqWarn', 'stopMoved', 'tgtOK', 'pastStop'];
+const hooks = (src) => {
+  const has = (n) => new RegExp(`^${n}\\s*(:?=|=>)|^(var|varip) bool ${n} `, 'm').test(src);
+  return src + '\n'
+    + HOOKS.filter(has).map((n) => `plot(${n}, "k_${n}", display = display.none)`).join('\n') + '\n'
+    + BOOLS.filter(has).map((n) => `plot(${n} ? 1 : 0, "k_${n}", display = display.none)`).join('\n') + '\n';
+};
+
+// One description of a case, used both to configure the script and to compute
+// the expected numbers. Prices are passed through untouched; `plan()` handles
+// the vocabulary that already existed.
+const build = (o) => {
+  let x = plan({ ...o, stop: o.atr ? 0 : o.stop, lev: o.lev ?? 100 });
+  if (o.fillQty === 0) x = num(x, '  Actual quantity', '0.0');
+  if (o.rawEntry != null) { x = num(x, '  Manual entry price', o.rawEntry); x = num(x, '  Actual fill price', o.rawEntry); }
+  if (o.rawStop != null) x = num(x, 'Stop price', o.rawStop);
+  if (o.rawTarget != null) { x = bool(x, 'Use custom target', true); x = num(x, '  Custom target price', o.rawTarget); }
+  if (o.rawCurStop != null) x = num(x, '  Current stop price (0 = initial stop)', o.rawCurStop);
+  if (o.step != null) x = num(x, 'Quantity step (0 = from the exchange)', o.step);
+  if (o.posLev != null) { x = bool(x, 'Show margin and estimated liquidation', true); x = num(x, '  Position leverage (x)', o.posLev); x = num(x, '  Maintenance margin rate (%)', o.mmr ?? 0.4); }
+  if (o.intrabar) x = x.replace('input.string(AL_CLOSE, "  Alert timing"', 'input.string(AL_TICK, "  Alert timing"');
+  if (o.tick != null) x = line(x, 'mtick', String(o.tick));
+  if (o.minQty != null) x = line(x, 'minQty', String(o.minQty));
+  // Stand in a realtime stream: bars from index `rtFrom` on are "realtime".
+  if (o.rtFrom != null) x = line(x, 'alRT', `bar_index >= ${o.rtFrom}`);
+  if (o.mode) x = x.replace('input.string("Decision", "Detail level"', `input.string("${o.mode}", "Detail level"`);
+  return hooks(x);
+};
+// THE BAR BEFORE THE LAST IS WHERE THE SCRIPT "LOADS", unless a case says
+// otherwise. The bar a script loads on is judged only on what trades after the
+// load, and offline a bar is one execution, so a crossing has to sit on a bar
+// that opened later to be seen at all.
+const go = (bars, o, opts = {}) => run(mk(bars, opts.t0), { source: build({ rtFrom: bars.length - 2, ...o }), alertMode: 'historical', ...opts });
+const last = (ctx, k) => ser(ctx, k).at(-1);
+const planMsgs = (ctx) => (ctx.alerts ?? []).map((a) => a.message).filter((m) => / · (PLANNING|ACTIVE) · /.test(m));
+const panel = (ctx) => readTable(ctx).join('\n');
+const near = (a, b, tol = 1e-9) => Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= tol * Math.max(1, Math.abs(b));
+
+// ----------------------------------------------------- independent truth ----
+// Written from the contract, not from main.pine. Money figures are obtained by
+// SIMULATING the trade — buy, sell, pay both fees — rather than by a closed form.
+const floorTo = (x, u) => Math.floor(x / u + 1e-9) * u;
+const ceilTo = (x, u) => Math.ceil(x / u - 1e-9) * u;
+const roundTo = (x, u) => Math.round(x / u) * u;
+// Net result of opening `q` at `e` and closing it at `p`, fees on both sides.
+const settle = (long, q, e, p, eBp, xBp) => (long ? q * (p - e) : q * (e - p)) - q * e * eBp / 1e4 - q * p * xBp / 1e4;
+
+function truth(o, close) {
+  const long = (o.dir ?? 'Long') === 'Long', active = o.stage === 'Active';
+  const eBp = o.entryBp ?? 5, xBp = o.exitBp ?? 5, tick = o.tick, step = o.step ?? o.minQty;
+  const awayFromEntry = (p) => (tick ? (long ? floorTo(p, tick) : ceilTo(p, tick)) : p);
+  const entry = active ? o.entry : (tick ? roundTo(o.entry, tick) : o.entry);   // a fill is never rounded
+  const stop = awayFromEntry(o.stop);
+  const stopNow = active && o.curStop ? awayFromEntry(o.curStop) : stop;
+  const R = Math.abs(entry - stop);
+  const lossPerUnit = -settle(long, 1, entry, stop, eBp, xBp);
+  let qty, capped = false, ideal;
+  if (active) qty = o.fillQty ?? 0.1;
+  else {
+    const budget = o.riskCash ?? (o.eq ?? 10000) * (o.risk ?? 1) / 100;
+    const raw = budget / (o.cost === false ? R : lossPerUnit);
+    const cap = (o.lev ?? 100) * (o.eq ?? 10000) / entry;
+    capped = raw > cap; ideal = Math.min(raw, cap);
+    qty = step ? floorTo(ideal, step) : ideal;
+    if (step && qty < step) qty = NaN;
+  }
+  const s = long ? 1 : -1;
+  const tgtRaw = o.target ? o.target : entry + s * (o.tgtR ?? 2) * R;
+  const target = tick ? roundTo(tgtRaw, tick) : tgtRaw;
+  return {
+    entry, stop, stopNow, R, qty, capped, ideal, target,
+    lossAtStop: -settle(long, qty, entry, stop, eBp, xBp),
+    atStopNow: settle(long, qty, entry, stopNow, eBp, xBp),
+    pnlNet: settle(long, qty, entry, close, eBp, xBp),
+    pnlGross: settle(long, qty, entry, close, 0, 0),
+    liveR: s * (close - entry) / R,
+    toStopR: s * (close - stopNow) / R,
+    be: long ? entry * (1 + eBp / 1e4) / (1 - xBp / 1e4) : entry * (1 - eBp / 1e4) / (1 + xBp / 1e4),
+  };
+}
+
+// LET V8 FINISH BEFORE THE RUNNER EXITS. These sections compile the whole
+// script a hundred times and more, and V8 baseline-compiles the newest of those
+// on a background thread. If the runner calls process.exit() while that thread
+// is waiting for a garbage collection only the main thread can perform, the
+// main thread — now blocked joining it — never performs it, and the process
+// prints its summary and hangs for ever. Seen in a stack sample:
+// BaselineBatchCompilerJob → CollectionBarrier::AwaitCollectionBackground on
+// the worker, WorkerThreadsTaskRunner::Shutdown → uv_thread_join on main.
+// Returning to the event loop for a moment lets the pending collection run.
+const settleV8 = () => new Promise((r) => setTimeout(r, 1000));
 
 export async function planChecks() {
+  // FIRST, WHILE THE PROCESS IS NEW. The two runs on the long series cost about
+  // 100 MB each in a fresh process and several gigabytes after the hundred
+  // and more short runs below, in a runtime that never gives memory back — enough for a
+  // hosted Linux runner to kill the whole test step.
+  section('PANEL — the plan block does not grow the table');
+  // The panel is a table declared with TBL_ROWS rows; a row written past the end
+  // is silently dropped, and the first to go is the closing disclaimer. Measured
+  // on the committed dataset at its busiest bar, with a full plan, margin and
+  // alerts on and every warning showing.
+  //
+  // Detailed must fit. Debug with all four adapters already ran to 81 rows before
+  // the position and alert fields existed — a standing overflow that is not this
+  // change's to fix — so it is held at 81: a row added to the plan block from now
+  // on fails here instead of pushing more of the panel off the end.
+  {
+    const TBL = +RAW.match(/^TBL_ROWS = (\d+)$/m)[1], DEBUG_BEFORE = 81;
+    // THE BUSIEST BAR, BY INDEX. Found by scanning the anomaly count over all
+    // 1,500 bars of the dataset: bar 414 has the most (6), with a "what changed"
+    // block and 5 events. It is named rather than searched for on every run
+    // because the search is a full-length run that costs gigabytes in a runtime
+    // that never gives memory back, and the dataset cannot drift under the index:
+    // the harness refuses to load it if its checksum changes. The anomaly count is
+    // asserted below, so a regenerated dataset fails here and asks for a new scan.
+    // With the four adapters wired in, that bar carries 10.
+    const BUSY = 414, BUSY_ANOM = 10;
+    const data = rows.slice(0, BUSY + 1), px = data.at(-1).close;
+    const adapters = (src) => {
+      let w = extMaster(bool(src, '  Long and short liquidations share one source and unit', true));
+      for (const l of ['long-liquidation', 'short-liquidation', 'funding', 'ETF flow']) w = enable(w, l);
+      w = wire(w, 'Long liquidations', 'extLiqL    = math.abs(close - close[1]) * volume');
+      w = wire(w, 'Short liquidations', 'extLiqS    = math.abs(high - low) * volume * 0.7');
+      w = wire(w, 'Aggregated funding rate', 'extFunding = (close - ta.sma(close, 20)) / ta.sma(close, 20) * 0.05');
+      return wire(w, 'US spot BTC ETF net flow', 'extEtf     = (close - close[1]) * 100.0');
+    };
+    // Only two series are needed, so the eighty-odd observation hooks are left
+    // off: every plotted series is held for every bar.
+    const lean = (src) => src.slice(0, src.indexOf('// ===================== INSTRUMENTATION'))
+      + '\nplot(rowsUsed, "t_rowsUsed", display = display.none)\nplot(anomCount, "t_anomCount", display = display.none)\n';
+    // Price is below the stop: through the stop, through at load, stop beyond liquidation.
+    const ACTIVE = { entry: Math.round(px * 1.05), stop: Math.round(px * 1.02), curStop: Math.round(px * 1.03), stage: 'Active', target: Math.round(px * 1.2), alerts: true, alertR: true, posLev: 125 };
+    const used = {};
+    for (const mode of ['Detailed', 'Debug']) {
+      const c = await run(data, { source: asMode(lean(adapters(build(ACTIVE))), mode) });
+      used[mode] = ser(c, 't_rowsUsed').at(-1);
+      if (mode === 'Detailed') {
+        check(ser(c, 't_anomCount').at(-1) === BUSY_ANOM, `measured on the dataset's busiest bar (${ser(c, 't_anomCount').at(-1)} anomalies at index ${BUSY}, adapters on)`);
+        const p = panel(c);
+        check(/STOP \| initial [\d,.]+ +· +current [\d,.]+/.test(p) && /INITIAL RISK \|[^|]*at stop now/.test(p) && /LIVE \| [^|]*net [^|]*gross/.test(p) && /STOP BLOCKED BY LIQ/.test(p) && /THROUGH STOP AT LOAD/.test(p) && /stop THROUGH by/.test(p),
+          'Detailed ACTIVE: initial and current stop each labelled, initial risk and at-stop-now each labelled, and the liquidation, through-stop and through-at-load warnings all still present');
+      }
+    }
+    check(used.Detailed <= TBL, `ACTIVE, everything on, busiest bar: Detailed uses ${used.Detailed} of ${TBL} table rows`);
+    check(used.Debug <= DEBUG_BEFORE, `ACTIVE, everything on, busiest bar: Debug uses ${used.Debug} rows — no more than the ${DEBUG_BEFORE} it used before the plan block changed`);
+
+    // THE PLAN BLOCK ITSELF, on hand-written bars where a run costs nothing: the
+    // rows a full plan adds over "no plan". It was twelve before the position and
+    // alert fields existed, and what surrounds it does not depend on the plan, so
+    // holding it at twelve in both stages is what keeps the totals above where
+    // they are. Planning is measured here rather than on the long series.
+    const PLAN_BLOCK_BEFORE = 12;
+    const SHORT = {
+      'ACTIVE': { entry: 1050, stop: 1020, curStop: 1030, stage: 'Active', target: 1200, alerts: true, alertR: true, posLev: 125 },
+      'PLANNING, size capped': { entry: 990, stop: 989, eq: 100000, risk: 5, lev: 1, alerts: true, alertR: true, posLev: 125 },
+    };
+    for (const [name, o] of Object.entries(SHORT)) for (const mode of ['Detailed', 'Debug']) {
+      const on = await go(flat(1000, WARM), { ...o, mode });
+      const off = await run(mk(flat(1000, WARM)), { source: bool(build({ ...o, mode }), 'Enable trade plan', false) });
+      const d = last(on, 't_rowsUsed') - last(off, 't_rowsUsed');
+      check(d <= PLAN_BLOCK_BEFORE, `${name}, margin and alerts on, ${mode}: the plan adds ${d} rows over no plan — no more than the ${PLAN_BLOCK_BEFORE} it added before`);
+      if (mode === 'Detailed' && name !== 'ACTIVE') check(/REQUIRED LEVERAGE \|[^|]*margin [^|]*est\. liq/.test(panel(on)) && /SIZE CAPPED/.test(panel(on)) && /RECREATE ALERT IF EDITED/.test(panel(on)),
+        'Detailed PLANNING: margin and liquidation ride on the leverage row; the cap and the recreate-the-alert reminder are still shown');
+    }
+    const unmoved = await go(flat(1000, WARM), { entry: 1000, stop: 950, stage: 'Active', mode: 'Detailed' });
+    check(/STOP \| 950/.test(panel(unmoved)) && !/current/.test(panel(unmoved)) && /AT INITIAL/.test(panel(unmoved)), 'Detailed: an unmoved stop is one price, marked AT INITIAL — not two stops');
+    const tiny = await go(flat(60000, WARM, 300), { entry: 60000, stop: 58000, eq: 100, risk: 1, minQty: 0.001, mode: 'Detailed' });
+    check(/SIZE \| cannot be ordered/.test(panel(tiny)) && /BELOW MIN ORDER/.test(panel(tiny)), 'Detailed: a size below the minimum is still said to be unorderable');
+  }
+
   section('PLAN / ALERTS — trade plan and alert behaviour');
+
+  // ===================================================================== 1 ==
+  // OBSERVATION 1 — history latched the alert before the alert was live.
+  // Bar WARM touches the manual entry on a HISTORICAL bar; the last bar — the
+  // only one the runtime treats as realtime — crosses it again. That second
+  // crossing is the first one anybody could have been told about.
+  {
+    const bars = [...flat(1000, WARM), [1000, 1012, 995, 1008], ...flat(1020, 3, 5), [1020, 1022, 1004, 1006]];
+    const c = await go(bars, { entry: 1010, stop: 900, alerts: true });
+    const m = planMsgs(c);
+    check(m.length === 1 && /Entry crossed at 1,?010/.test(m[0]),
+      `O1 an entry touched in loaded history still alerts when it is crossed in realtime (${m.length} delivered)`);
+    const a = await go([...flat(1000, WARM), [1000, 1002, 948, 990], ...flat(990, 3, 5), [990, 992, 940, 945]],
+      { entry: 1000, stop: 950, stage: 'Active', alerts: true });
+    check(planMsgs(a).length === 1 && /Stop crossed/.test(planMsgs(a)[0] ?? ''),
+      `O1 a stop wicked in history (and closed back above) still alerts when it is hit in realtime (${planMsgs(a).length} delivered)`);
+  }
+
+  // ===================================================================== 2 ==
+  // OBSERVATION 2 — a gap over the level never "contained" it.
+  for (const dir of ['Long', 'Short']) {
+    const L = dir === 'Long';
+    // Stop 950 / 1050. The last bar opens beyond it and never trades back.
+    const gapBar = L ? [930, 935, 920, 925] : [1070, 1080, 1065, 1075];
+    const c = await go([...flat(1000, WARM), gapBar], { dir, entry: 1000, stop: L ? 950 : 1050, stage: 'Active', alerts: true });
+    const m = planMsgs(c);
+    check(m.length === 1 && /Stop crossed at 1?,?0?9?50/.test(m[0]) && /gapped through/.test(m[0]),
+      `O2 ${dir.toLowerCase()}: a bar that gaps clean over the stop is reported, and reported as a gap — "${m[0] ?? 'nothing delivered'}"`);
+    const tBar = L ? [1120, 1130, 1115, 1125] : [880, 885, 870, 875];
+    const t = await go([...flat(1000, WARM), tBar], { dir, entry: 1000, stop: L ? 950 : 1050, stage: 'Active', alerts: true });
+    check(planMsgs(t).length === 1 && /Target crossed at 1?,?[0-9]+/.test(planMsgs(t)[0]),
+      `O2 ${dir.toLowerCase()}: a gap over the 2R target is reported too`);
+  }
+
+  // ===================================================================== 3 ==
+  // OBSERVATION 3 — a level that moves every bar re-armed every bar, and a
+  // market-following entry is by definition inside its own bar.
+  {
+    const wander = [...flat(1000, WARM), ...Array.from({ length: 12 }, (_, i) => [1000 + i * 7, 1012 + i * 7, 996 + i * 7, 1007 + i * 7])];
+    const c = await go(wander, { alerts: true, rtFrom: WARM }, { alertMode: 'historical' });
+    check(planMsgs(c).length === 0,
+      `O3 PLANNING with a market-following entry and an ATR stop sends nothing over 12 realtime bars (${planMsgs(c).length} sent)`);
+    // Manual entry far from price + ATR stop: the stop moves every bar, the entry does not, nothing is crossed.
+    const d = await go(wander, { entry: 2000, atr: true, dir: 'Short', alerts: true, rtFrom: WARM }, { alertMode: 'historical' });
+    check(planMsgs(d).length === 0, `O3 an ATR stop moving under an untouched manual entry sends nothing (${planMsgs(d).length} sent)`);
+    // ...and the manual entry itself still alerts, once, when price gets there.
+    const e = await go([...wander, [1084, 1205, 1080, 1200], [1200, 1210, 1190, 1195]], { entry: 1150, stop: 900, alerts: true, rtFrom: WARM }, { alertMode: 'historical' });
+    check(planMsgs(e).length === 1 && /Entry crossed at 1,?150/.test(planMsgs(e)[0]), `O3 ...while the manual entry alerts exactly once when it is crossed (${planMsgs(e).length} sent)`);
+  }
+
+  // ===================================================================== 4 ==
+  // OBSERVATION 4 — several events in one bar. The Pine documentation says each
+  // alert() call triggers the first time IT executes in the realtime bar, so
+  // separate calls are not documented as lost; they are merged anyway so that
+  // one bar is one message with the stop first. One bar here trades through the
+  // stop (950), 1R (1050) and the target (1100).
+  {
+    const c = await go([...flat(1000, WARM), [1000, 1110, 940, 1000]], { entry: 1000, stop: 950, stage: 'Active', alerts: true, alertR: true });
+    const m = planMsgs(c);
+    check(m.length === 1, `O4 stop, 1R and target crossed in one bar arrive as ONE message (${m.length} delivered)`);
+    const s = m[0] ?? '';
+    check(s.indexOf('Stop crossed') >= 0 && s.indexOf('Stop crossed') < s.indexOf('Target crossed') && /1R crossed/.test(s) && /2R crossed/.test(s),
+      `O4 the message lists every level, the stop first — "${s}"`);
+    check(/ORDER UNKNOWN/.test(s), 'O4 a stop and a target in the same bar are marked as order unknown');
+    check(/LONG/.test(s) && /entry 1,?000/.test(s) && /stop 950/.test(s) && /qty 0\.10* /.test(s),
+      'O4 the message carries direction, entry, stop and quantity, so a stale server-side alert can be recognised');
+    const only = await go([...flat(1000, WARM), [1000, 1010, 940, 960]], { entry: 1000, stop: 950, stage: 'Active', alerts: true });
+    check(planMsgs(only).length === 1 && !/ORDER UNKNOWN/.test(planMsgs(only)[0]), 'O4 a stop alone carries no order caveat');
+  }
+
+  // ===================================================================== 5 ==
+  // OBSERVATION 5 — an open position resized itself and its R moved.
+  // The position: 0.2 filled at 1000.37, initial stop 950. Everything else is
+  // varied; quantity and 1R may not move. 1R is recovered from live R, which is
+  // (close - fill) / 1R by definition.
+  {
+    const bars = [...flat(1000, WARM), [1000, 1040, 990, 1030]];
+    const pos = { entry: 1000.37, stop: 950, stage: 'Active', fillQty: 0.2 };
+    const VARY = [
+      ['baseline', {}], ['equity x50', { eq: 500000 }], ['equity /100', { eq: 100 }], ['risk 10%', { risk: 10 }],
+      ['fixed cash risk', { riskCash: 5 }], ['max exposure 0.1x', { lev: 0.1 }], ['ATR stop switched on', { atr: true, rawStop: 950 }],
+      ['ATR multiple 10', { atr: true, rawStop: 950, atrMult: 10 }], ['costs out of sizing', { cost: false }],
+      ['current stop trailed to 1010', { curStop: 1010 }], ['current stop loosened to 900', { curStop: 900 }],
+      ['quantity step 0.5', { step: 0.5 }], ['tick 5', { tick: 5 }],
+    ];
+    const seen = [];
+    for (const [why, extra] of VARY) {
+      const c = await go(bars, { ...pos, ...extra });
+      const q = last(c, 't_qty'), R = (1030 - 1000.37) / last(c, 't_liveR');
+      seen.push([why, q, R]);
+    }
+    const badQ = seen.filter(([, q]) => q !== 0.2), badR = seen.filter(([, , R]) => !near(R, 50.37));
+    check(badQ.length === 0, `O5 ACTIVE quantity is the filled 0.2 under ${VARY.length} setting changes${badQ.length ? ' — moved by: ' + badQ.map(([w, q]) => `${w} → ${q}`).join('; ') : ''}`);
+    check(badR.length === 0, `O5 ACTIVE 1R is |fill − initial stop| = 50.37 under the same changes${badR.length ? ' — moved by: ' + badR.map(([w, , R]) => `${w} → ${R}`).join('; ') : ''}`);
+    const fillKept = await go(bars, { ...pos, tick: 5 });
+    check(last(fillKept, 't_entry') === 1000.37, `O5 the average fill is used as typed, never snapped to the tick (${last(fillKept, 't_entry')})`);
+
+    const noQty = await go(bars, { ...pos, fillQty: 0 });
+    check(bser(noQty, 'needFill').at(-1) === 1 && !Number.isFinite(last(noQty, 't_qty')) && /FILL PRICE AND QUANTITY/.test(panel(noQty)),
+      'O5 an open position with no quantity asks for one — the planned size is not substituted');
+    const noFill = await go(bars, { ...pos, rawEntry: '0.0' });
+    check(bser(noFill, 'needFill').at(-1) === 1 && !Number.isFinite(last(noFill, 't_qty')), 'O5 ...and so does one with no fill price');
+
+    // The four ACTIVE figures are separate numbers. Stop trailed above the fill.
+    const tr = await go(bars, { ...pos, curStop: 1010 });
+    const t = truth({ ...pos, curStop: 1010 }, 1030);
+    check(near(last(tr, 't_actRisk'), t.lossAtStop) && t.lossAtStop > 0, `O5 initial risk is the simulated loss at the INITIAL stop (${t.lossAtStop.toFixed(4)})`);
+    check(near(last(tr, 'k_stopPnl'), t.atStopNow) && t.atStopNow > 0, `O5 the result at the CURRENT stop is separate, and a trailed stop is a profit (+${t.atStopNow.toFixed(4)})`);
+    check(near(last(tr, 't_liveR'), t.liveR) && near(last(tr, 't_pnlNet'), t.pnlNet), 'O5 live R and live net P&L are the other two, each against simulation');
+    check(bser(tr, 'planOK').at(-1) === 1, 'O5 a current stop beyond the fill on the profitable side is a valid plan, not a wrong-side stop');
+    const p = panel(tr);
+    check(/INITIAL RISK/.test(p) && /AT STOP NOW/.test(p) && /LIVE/.test(p) && /NET P&L/.test(p), 'O5 the panel shows all four as separate rows');
+  }
+
+  // ===================================================================== 6 ==
+  // OBSERVATION 6 — with costs out of the SIZING, "net" P&L was the gross one.
+  for (const dir of ['Long', 'Short']) {
+    const o = { dir, entry: 1000, stop: dir === 'Long' ? 950 : 1050, stage: 'Active', fillQty: 0.5, cost: false, entryBp: 4, exitBp: 6 };
+    const c = await go([...flat(1000, WARM), [1000, 1040, 990, 1030]], o);
+    const t = truth(o, 1030);
+    check(near(last(c, 't_pnlNet'), t.pnlNet) && Math.abs(t.pnlNet - t.pnlGross) > 0.4,
+      `O6 ${dir.toLowerCase()}, costs out of sizing: net P&L still pays both fees (${t.pnlNet.toFixed(4)} net vs ${t.pnlGross.toFixed(4)} gross; got ${last(c, 't_pnlNet')})`);
+    check(near(last(c, 't_bePx'), t.be) && t.be !== 1000, `O6 ${dir.toLowerCase()}: break-even still includes them (${t.be.toFixed(4)})`);
+    check(near(last(c, 't_actRisk'), t.lossAtStop), `O6 ${dir.toLowerCase()}: so does the estimated loss at the stop (${t.lossAtStop.toFixed(4)})`);
+  }
+
+  // ===================================================================== 7 ==
+  // OBSERVATION 7 — |distance| made "through the stop" read as "away from it".
+  for (const dir of ['Long', 'Short']) {
+    const L = dir === 'Long';
+    const o = { dir, entry: 1000, stop: L ? 950 : 1050, stage: 'Active' };
+    const c = await go([...flat(1000, WARM), L ? [1000, 1001, 920, 925] : [1000, 1080, 999, 1075]], o);
+    check(near(last(c, 't_toStopR'), -0.5), `O7 ${dir.toLowerCase()}: half an R THROUGH the stop is −0.50R, not +0.50R (got ${last(c, 't_toStopR')})`);
+    check(/THROUGH by 0\.50?R/.test(panel(c)), `O7 ${dir.toLowerCase()}: and the panel says THROUGH`);
+  }
+
+  // The same defect on the other side: distance-to-target was an absolute value
+  // too, so a position half an R PAST its target read as half an R short of it.
+  for (const dir of ['Long', 'Short']) {
+    const L = dir === 'Long';
+    // Target 2R: 1100 / 900. The last bar closes 0.5R beyond it.
+    const o = { dir, entry: 1000, stop: L ? 950 : 1050, stage: 'Active' };
+    const c = await go([...flat(1000, WARM), L ? [1000, 1130, 999, 1125] : [1000, 1001, 870, 875]], o);
+    check(near(last(c, 't_toTargetR'), -0.5), `O7 ${dir.toLowerCase()}: half an R PAST the target is −0.50R, not +0.50R (got ${last(c, 't_toTargetR')})`);
+    check(/TO TARGET \| REACHED/.test(panel(c)), `O7 ${dir.toLowerCase()}: and the panel says REACHED`);
+    // Short of the target it is still the plain positive distance.
+    const b = await go([...flat(1000, WARM), L ? [1000, 1060, 999, 1050] : [1000, 1001, 940, 950]], o);
+    check(near(last(b, 't_toTargetR'), 1) && near(last(b, 't_toStopR'), 2) && near(last(b, 't_liveR'), 1),
+      `O7 ${dir.toLowerCase()}: at +1R the target is 1R ahead, the stop 2R behind and live R is +1 (${last(b, 't_toTargetR')} / ${last(b, 't_toStopR')} / ${last(b, 't_liveR')})`);
+  }
+
+  // ===================================================================== 8 ==
+  // OBSERVATION 8 — size came from unrounded prices, and from no order step.
+  {
+    const bars = [...flat(60000, WARM, 300)];
+    for (const dir of ['Long', 'Short']) {
+      const L = dir === 'Long';
+      const o = { dir, entry: 60000.37, stop: L ? 58000.11 : 62000.11, eq: 25000, risk: 2, tick: 0.5, step: 0.001 };
+      const c = await go(bars, o), t = truth(o, 60000);
+      check(last(c, 't_entry') === 60000.5 && last(c, 't_stop') === (L ? 58000 : 62000.5),
+        `O8 ${dir.toLowerCase()}: entry snaps to the nearest tick and the stop AWAY from entry (${last(c, 't_entry')} / ${last(c, 't_stop')})`);
+      check(near(last(c, 't_qty'), t.qty) && near(t.qty / 0.001, Math.round(t.qty / 0.001)),
+        `O8 ${dir.toLowerCase()}: the size is computed from the snapped prices and floored to the 0.001 step (${t.qty.toFixed(3)}; got ${last(c, 't_qty')})`);
+      check(near(last(c, 't_actRisk'), t.lossAtStop) && t.lossAtStop <= 500 + 1e-9,
+        `O8 ${dir.toLowerCase()}: risk is recomputed from the stepped size and never exceeds the 500 budget (${t.lossAtStop.toFixed(4)})`);
+      const p = panel(c);
+      check(p.includes(L ? '58000.00' : '62000.50') && p.includes('60000.50') && near(last(c, 't_rskBot'), L ? 58000 : 60000.5) && near(last(c, 't_rskTop'), L ? 60000.5 : 62000.5),
+        `O8 ${dir.toLowerCase()}: the panel and the drawing show those same prices`);
+    }
+    // HALF A TICK GOES UP, every time. 57999.95 / 0.1 is 579999.4999… in binary,
+    // and plain rounding sent it down to 57999.9 while 60000.25 on a 0.5 tick went
+    // up. The stop is not rounded this way at all: it goes away from the entry.
+    for (const dir of ['Long', 'Short']) {
+      const L = dir === 'Long';
+      const c = await go(flat(58500, WARM, 300), { dir, entry: 58500, rawEntry: 58500.05, stop: L ? 57000 : 60000, rawStop: L ? 57000.05 : 60000.05, target: L ? 59999.95 : 56999.95, rawTarget: L ? 59999.95 : 56999.95, eq: 25000, risk: 2, tick: 0.1, step: 0.001 });
+      check(near(last(c, 't_entry'), 58500.1, 1e-12) && near(last(c, 'k_tgtPx'), L ? 60000 : 57000, 1e-12) && near(last(c, 't_stop'), L ? 57000 : 60000.1, 1e-12),
+        `O8 ${dir.toLowerCase()}: on a 0.1 tick, half a tick rounds up for the entry and the target (${last(c, 't_entry')} / ${last(c, 'k_tgtPx')}), and the stop still goes away from the entry (${last(c, 't_stop')})`);
+    }
+    // On-tick prices are not moved by the conservative rounding.
+    const on = await go(bars, { entry: 60000, stop: 58000.5, tick: 0.5 });
+    check(last(on, 't_stop') === 58000.5, 'O8 a stop already on the tick is left where it is');
+
+    // Below the minimum: no executable quantity is shown at all.
+    const small = { entry: 60000, stop: 58000, eq: 100, risk: 1, minQty: 0.001 };
+    const s = await go(bars, small);
+    check(!Number.isFinite(last(s, 't_qty')) && bser(s, 'qtyTooSmall').at(-1) === 1, 'O8 a size below the minimum order yields no quantity');
+    check(/BELOW MINIMUM ORDER/.test(panel(s)) && /cannot be placed/.test(panel(s)) && !/POSITION \|/.test(panel(s)),
+      'O8 ...and the panel says it cannot be placed instead of printing a POSITION row');
+    // Exchange step unknown: said, and the user's own step is honoured.
+    const unk = await go(bars, { entry: 60000, stop: 58000 });
+    check(/STEP UNKNOWN/.test(panel(unk)), 'O8 with no step from the exchange the size is labelled STEP UNKNOWN');
+    const own = await go(bars, { entry: 60000, stop: 58000, eq: 25000, risk: 2, step: 0.01 });
+    const tOwn = truth({ entry: 60000, stop: 58000, eq: 25000, risk: 2, step: 0.01 }, 60000);
+    check(near(last(own, 't_qty'), tOwn.qty) && !/STEP UNKNOWN/.test(panel(own)), `O8 a user-supplied step is applied (${tOwn.qty.toFixed(2)})`);
+  }
+
+  // ===================================================================== 9 ==
+  // OBSERVATION 9 — a custom target on the wrong side just disappeared.
+  for (const dir of ['Long', 'Short']) {
+    const L = dir === 'Long';
+    const c = await go(flat(1000, WARM), { dir, entry: 1000, stop: L ? 950 : 1050, target: L ? 980 : 1020 });
+    const p = panel(c);
+    check(/wrong side/.test(p) && new RegExp(`must be ${L ? 'above' : 'below'} entry`).test(p),
+      `O9 ${dir.toLowerCase()}: a custom target on the wrong side is named as one, with the side it must be on`);
+    check(Number.isFinite(last(c, 't_qty')) && !Number.isFinite(last(c, 't_tgtGrossR')), `O9 ${dir.toLowerCase()}: the plan still sizes; only the target is unused`);
+  }
+
+  // ================================================================ matrix ==
+  // Long/Short × Planning/Active × costs in/out of sizing × normal/gap, each
+  // against the simulated truth, with a tick and a step in force.
+  section('PLAN — direction × stage × cost switch × bar shape, against simulated trades');
+  for (const dir of ['Long', 'Short']) for (const stage of ['Planning', 'Active']) for (const cost of [true, false]) for (const shape of ['normal', 'gap']) {
+    const L = dir === 'Long';
+    const lastBar = shape === 'normal' ? [1000, 1024, 992, L ? 1018.5 : 985.5] : (L ? [930, 936, 921, 927.5] : [1070, 1079, 1064, 1072.5]);
+    const o = { dir, stage, cost, entry: 1000.2, stop: L ? 950.3 : 1049.7, eq: 20000, risk: 1.5, entryBp: 3, exitBp: 7, tick: 0.5, step: 0.001, fillQty: 0.337, curStop: stage === 'Active' ? (L ? 960.2 : 1040.3) : 0 };
+    const c = await go([...flat(1000, WARM), lastBar], o), close = lastBar[3], t = truth(o, close);
+    const F = [['t_entry', t.entry], ['t_stop', t.stop], ['k_stopNow', t.stopNow], ['t_qty', t.qty], ['t_actRisk', t.lossAtStop], ['k_stopPnl', t.atStopNow],
+      ['t_pnlNet', t.pnlNet], ['t_pnlGross', t.pnlGross], ['t_liveR', t.liveR], ['t_toStopR', t.toStopR], ['t_bePx', t.be], ['t_target', t.target]];
+    const bad = F.filter(([k, w]) => !near(last(c, k), w));
+    check(bad.length === 0, `${dir} · ${stage} · costs ${cost ? 'in' : 'out of'} sizing · ${shape} — ${F.length} quantities match${bad.length ? ': ' + bad.map(([k, w]) => `${k} got ${last(c, k)} want ${w}`).join('; ') : ''}`);
+  }
+
+  // =============================================================== extreme ==
+  // Nothing here may print NaN, a negative quantity or an infinity, or throw.
+  section('PLAN — degenerate and extreme inputs');
+  {
+    const EXT = [
+      ['stop 0 (unset)', { entry: 1000, rawStop: '0.0', stop: 1 }],
+      ['manual entry 0', { rawEntry: '0.0', entry: 1000, stop: 950 }],
+      ['stop equal to entry', { entry: 1000, stop: 1000 }],
+      ['stop one tick from entry, 10% risk, 10x cap', { entry: 1000, stop: 999.5, tick: 0.5, risk: 10, lev: 10 }],
+      ['equity 1', { entry: 1000, stop: 950, eq: 1, minQty: 0.001 }],
+      ['ATR multiple 10 on a short', { dir: 'Short', atr: true, atrMult: 10 }],
+      ['ATR stop that would be below zero', { atr: true, atrMult: 10, entry: 20 }],
+      ['short whose 2R/3R would be below zero', { dir: 'Short', entry: 1000, stop: 1600, tgtR: 20 }],
+      ['costs at the 200 bp ceiling', { entry: 1000, stop: 950, entryBp: 200, exitBp: 200 }],
+      ['active, quantity 0', { entry: 1000, stop: 950, stage: 'Active', fillQty: 0 }],
+      ['active, current stop far through price', { entry: 1000, stop: 950, stage: 'Active', curStop: 5000 }],
+      ['active, enormous quantity', { entry: 1000, stop: 950, stage: 'Active', fillQty: 1e9 }],
+      ['leverage 1x long (no liquidation above zero)', { entry: 1000, stop: 950, posLev: 1 }],
+      ['leverage 125x, stop beyond liquidation', { entry: 1000, stop: 950, posLev: 125 }],
+      ['target on the wrong side', { entry: 1000, stop: 950, target: 900 }],
+      ['step larger than the size', { entry: 1000, stop: 950, step: 1000 }],
+    ];
+    for (const mode of ['Decision', 'Detailed']) for (const [why, o] of EXT) {
+      let p = '', q = NaN, err = '';
+      try { const c = await go([...flat(1000, WARM), [1000, 1010, 990, 1005]], { ...o, mode, alerts: true }); p = panel(c); q = last(c, 't_qty'); } catch (e) { err = String(e.message ?? e); }
+      const ugly = /NaN|Infinity|∞|undefined/.test(p) || /(POSITION|SIZE) \|[^|]*-\d/.test(p);
+      check(!err && !ugly && !(q < 0), `${mode}: ${why} — no NaN, no negative size, no infinity${err ? ' — threw ' + err : ugly ? ' — panel: ' + p.split('\n').filter((l) => /NaN|Infinity|-\d/.test(l)).join(' / ') : ''}`);
+    }
+    const zero = await go(flat(1000, WARM), { atr: true, atrMult: 10, entry: 20 });
+    check(bser(zero, 'planOK').at(-1) !== 1 && bser(zero, 'needStop').at(-1) === 1, 'an ATR stop at or below zero is no stop: the plan asks for one instead of sizing against a negative price');
+  }
+
+  // ============================================================== leverage ==
+  section('PLAN — optional margin and estimated liquidation');
+  {
+    const bars = flat(1000, WARM);
+    const off = await go(bars, { entry: 1000, stop: 950 });
+    check(!/LIQUIDATION|MARGIN/.test(panel(off)) && /useLev\s+= input\.bool\(false/.test(RAW), 'off by default: no margin or liquidation row, and nothing else changes');
+    for (const dir of ['Long', 'Short']) {
+      const L = dir === 'Long', lev = 10, m = 0.005;
+      const o = { dir, entry: 1000, stop: L ? 950 : 1050, eq: 10000, risk: 1, posLev: lev, mmr: 0.5 };
+      const c = await go(bars, o), t = truth(o, 1000);
+      // Independent derivation: find the price at which margin + P&L equals the
+      // maintenance requirement, by bisection rather than by the closed form.
+      const eqAt = (P) => 1000 / lev + (L ? P - 1000 : 1000 - P) - m * P;
+      let lo = L ? 1 : 1000, hi = L ? 1000 : 3000;
+      for (let i = 0; i < 200; i++) { const mid = (lo + hi) / 2; if ((eqAt(mid) > 0) === L) hi = mid; else lo = mid; }
+      check(near(last(c, 'k_liqPx'), lo, 1e-9), `${dir.toLowerCase()} 10x, 0.5% maintenance: liquidation is where margin + P&L meets maintenance (${lo.toFixed(4)}; got ${last(c, 'k_liqPx')})`);
+      check(near(last(c, 'k_margin'), t.qty * 1000 / lev), `${dir.toLowerCase()}: margin is notional / leverage (${(t.qty * 100).toFixed(4)})`);
+      check(last(c, 'k_liqWarn') === 0, `${dir.toLowerCase()}: a stop inside the liquidation price raises no warning`);
+      const w = await go(bars, { ...o, stop: L ? 880 : 1120 });
+      check(last(w, 'k_liqWarn') === 1 && /BEYOND THE ESTIMATED LIQUIDATION/.test(panel(w)), `${dir.toLowerCase()}: a stop beyond it does, on the panel`);
+      check(near(last(c, 't_qty'), t.qty), `${dir.toLowerCase()}: switching the estimate on does not change the size (${t.qty})`);
+    }
+  }
+
+  await settleV8();
+}
+
+// =========================================================== alert state ====
+export async function planAlertChecks() {
+  section('PLAN ALERTS — history to realtime, timing, and once per level');
+  {
+    // ALREADY THROUGH AT LOAD. History closes below the stop; the realtime bar
+    // is below it too. Nothing just happened, so nothing is sent — and it is said.
+    const pre = await go([...flat(1000, WARM), [1000, 1001, 930, 935], [935, 940, 925, 930]], { entry: 1000, stop: 950, stage: 'Active', alerts: true });
+    check(planMsgs(pre).length === 0, `price already through the stop at load is not a new event (${planMsgs(pre).length} sent)`);
+    check(last(pre, 'k_preStop') === 1 && /already through the stop when this loaded/.test(panel(pre)) && /THROUGH by/.test(panel(pre)), '...and the panel reports it');
+
+    // RE-ARMED BY A CLOSE BACK INSIDE. Through at load is not through for ever:
+    // once a REALTIME bar closes back on the untouched side, the level is live
+    // again and the next crossing is a new event — sent once, like any other.
+    // Checked in both timings; offline each bar is one execution, so what differs
+    // between them here is only that the same rule holds.
+    for (const intrabar of [false, true]) for (const dir of ['Long', 'Short']) {
+      const L = dir === 'Long', when = intrabar ? 'intrabar' : 'bar close';
+      // Stop 950 / 1050. History ends through it. Realtime: still through; closes
+      // back inside (its own range still spans the stop); crosses again; recovers;
+      // crosses a second time.
+      const m = (a) => (L ? a : a.map((x) => 2000 - x)).sort((x, y) => x - y);
+      const bar = (o, h, l, c) => { const [lo, hi] = m([l, h]); return [L ? o : 2000 - o, hi, lo, L ? c : 2000 - c]; };
+      const seq = [...flat(1000, WARM), bar(1000, 1001, 925, 930),
+        bar(930, 940, 925, 935), bar(935, 965, 930, 960), bar(960, 962, 940, 945), bar(945, 970, 940, 965), bar(965, 966, 930, 935)];
+      const o = { dir, entry: 1000, stop: L ? 950 : 1050, stage: 'Active', alerts: true, intrabar, rtFrom: WARM + 1 };
+      const still = await go(seq.slice(0, WARM + 2), o, { alertMode: 'historical' });
+      check(planMsgs(still).length === 0 && last(still, 'k_preStop') === 1, `${when} · ${dir.toLowerCase()}: through the stop at load and still through — nothing sent, panel flag on`);
+      const back = await go(seq.slice(0, WARM + 3), o, { alertMode: 'historical' });
+      check(planMsgs(back).length === 0 && last(back, 'k_preStop') === 0 && !/already through/.test(panel(back)),
+        `${when} · ${dir.toLowerCase()}: the bar that closes back inside sends nothing itself and clears the flag (flag ${last(back, 'k_preStop')})`);
+      const again = await go(seq, o, { alertMode: 'historical' });
+      const sent = planMsgs(again);
+      check(sent.length === 1 && /Stop crossed/.test(sent[0] ?? ''), `${when} · ${dir.toLowerCase()}: the next crossing of the stop IS sent, once, across two further crossings (${sent.length} sent)`);
+
+      // Target 1100 / 900 with 1R and 2R behind price at load, 3R ahead of it.
+      const fav = [...flat(1000, WARM), bar(1000, 1125, 995, 1120), bar(1120, 1125, 1030, 1040), bar(1040, 1160, 1035, 1155), bar(1155, 1160, 1030, 1040), bar(1040, 1160, 1035, 1155)];
+      const f = await go(fav, { ...o, alertR: true }, { alertMode: 'historical' });
+      const fm = planMsgs(f);
+      check(fm.length === 1 && ['Target crossed', '1R crossed', '2R crossed', '3R crossed'].every((w) => fm[0].includes(w)),
+        `${when} · ${dir.toLowerCase()}: target, 1R and 2R through at load re-arm the same way and are sent once with 3R (${fm.length} sent${fm[0] ? ': ' + fm[0].split(' | ')[0].split(' · ').slice(3).join(' · ') : ''})`);
+    }
+    // A FORMING bar back inside the stop re-arms nothing: only a close does.
+    {
+      const nowSlot = Math.floor(Date.now() / H4) * H4;
+      const seq = [...flat(1000, WARM), [1000, 1001, 925, 930], [930, 965, 925, 960]];
+      const forming = await go(seq, { entry: 1000, stop: 950, stage: 'Active', alerts: true, intrabar: true }, { t0: nowSlot - (seq.length - 1) * H4 });
+      check(last(forming, 'k_preStop') === 1 && planMsgs(forming).length === 0, 'intrabar: a forming bar trading back inside the stop does not re-arm it — only its close can');
+    }
+
+    // HISTORY NEVER COUNTS. 30 historical bars cross the stop and the target
+    // repeatedly; the counters stay at zero until realtime starts.
+    const churn = [...flat(1000, WARM), ...Array.from({ length: 30 }, (_, i) => (i % 2 ? [1000, 1110, 990, 1000] : [1000, 1010, 940, 1000]))];
+    const h = await go(churn, { entry: 1000, stop: 950, stage: 'Active', alerts: true, alertR: true, rtFrom: churn.length + 5 }, { alertMode: 'historical' });
+    check(last(h, 't_alFire') === 0 && last(h, 't_alSup') === 0 && planMsgs(h).length === 0, 'thirty historical crossings change no alert state: nothing sent, nothing latched, nothing counted');
+
+    // ONCE PER LEVEL in a realtime stream: the stop is crossed on three
+    // realtime bars; one message, two suppressions.
+    const osc = [...flat(1000, WARM), [1000, 1010, 940, 1000], [1000, 1010, 945, 1000], [1000, 1010, 948, 1000]];
+    const o1 = await go(osc, { entry: 1000, stop: 950, stage: 'Active', alerts: true, rtFrom: WARM - 1 }, { alertMode: 'historical' });
+    check(planMsgs(o1).length === 1 && last(o1, 't_alFire') === 1 && last(o1, 't_alSup') === 2, `price oscillating across an unchanged stop alerts once (${planMsgs(o1).length} sent, ${last(o1, 't_alSup')} suppressed)`);
+    // A different level later is a different message.
+    const seq = [...flat(1000, WARM), [1000, 1060, 990, 1050], [1050, 1110, 1040, 1100], [1100, 1105, 940, 945]];
+    const o2 = await go(seq, { entry: 1000, stop: 950, stage: 'Active', alerts: true, alertR: true, rtFrom: WARM - 1 }, { alertMode: 'historical' });
+    const m2 = planMsgs(o2);
+    check(m2.length === 3 && /^[^|]*1R crossed/.test(m2[0]) && /Target crossed/.test(m2[1]) && /Stop crossed/.test(m2[2]) && !/ORDER UNKNOWN/.test(m2.join('')),
+      `1R, then the target, then the stop on three bars are three messages in that order (${m2.length})`);
+
+    // TIMING. The last bar is made genuinely unconfirmed by ending the series in
+    // the current 4H slot, so its close time is in the future. It OPENED AFTER THE
+    // LOAD (the script loads on the flat bar before it), so its wick is something
+    // that happened while the alert was running. The same wick on the bar the
+    // script loaded on is planLoadChecks.
+    const nowSlot = Math.floor(Date.now() / H4) * H4;
+    const wick = [...flat(1000, WARM), [1000, 1010, 940, 1000]];
+    const t0 = nowSlot - (wick.length - 1) * H4;
+    const closeMode = await go(wick, { entry: 1000, stop: 950, stage: 'Active', alerts: true }, { t0 });
+    check(planMsgs(closeMode).length === 0, 'BAR CLOSE (default): a forming bar that opened after the load and has wicked through the stop sends nothing yet');
+    const tickMode = await go(wick, { entry: 1000, stop: 950, stage: 'Active', alerts: true, intrabar: true }, { t0 });
+    check(planMsgs(tickMode).length === 1 && /intrabar$/.test(planMsgs(tickMode)[0]), 'INTRABAR: the same forming bar, opened after the load, alerts as soon as the level trades');
+    const closed = await go(wick, { entry: 1000, stop: 950, stage: 'Active', alerts: true });
+    check(planMsgs(closed).length === 1 && /bar close$/.test(planMsgs(closed)[0]), 'BAR CLOSE: once that bar has closed, the wick IS reported — a stop order would have filled on it');
+    check(/alertWhen = input\.string\(AL_CLOSE,/.test(RAW), 'bar close is the default timing');
+
+    // STRUCTURE. What these declarations do between ticks is run in planLoadChecks.
+    const LATCHES = ['sentEntry', 'sentStop', 'sentTgt', 'sentR1', 'sentR2', 'sentR3'];
+    check(LATCHES.every((n) => new RegExp(`^varip bool ${n}\\s+= false$`, 'm').test(RAW)),
+      'all six once-per-level latches are varip, so a realtime rollback cannot re-arm them between ticks');
+    const body = RAW.split('\n').filter((l) => !l.trimStart().startsWith('//')).join('\n');
+    const sec20 = body.slice(body.indexOf('var array<int> alStat'), body.indexOf('bgLum'));
+    check((sec20.match(/\balert\(/g) ?? []).length === 1, 'the plan section has exactly one alert() call — one evaluation, one message');
+    check(/^alEval\s+= alRT and \(alIntrabar or barstate\.isconfirmed\)$/m.test(RAW) && /^alRT\s+= barstate\.isrealtime$/m.test(RAW),
+      'every alert condition is gated on a realtime bar');
+    check(/ALERTS \|/.test(panel(closed)) && /recreate the alert after ANY change/.test(panel(closed)), 'the panel tells the user to recreate the alert after any change');
+    check(!/MAX LOSS/i.test(body), 'the words "max loss" appear nowhere in the script');
+    check(/a gap or slippage loses more/.test(panel(closed)) && /excl\. funding/.test(panel(closed)), 'the panel says a stop can fill worse than its price, and that funding is not included');
+    note('NOT VERIFIED OFFLINE: delivery by a server-side alert. See TRADINGVIEW-VALIDATION.md.');
+  }
+
+  await settleV8();
+}
+
+// ==================================================== load, ticks, rollback ==
+// Several updates of one bar, with rollback — see runLive. `load` is the forming
+// bar as it was when the script loaded; its wicks are from before that.
+export async function planLoadChecks() {
+  section('PLAN ALERTS — the bar the script loaded on, tick by tick');
+  // How the runtime may show the forming bar at the load: run as history first
+  // (what TradingView documents), or not seen until its first realtime update.
+  const HOWS = ['seen as history', 'first seen live'];
+  const live = async (hist, load, ticks, o, how = HOWS[0], onTick) => {
+    const slot = Math.floor(Date.now() / H4) * H4;
+    const row = (b, k) => mk([b], slot + k * H4)[0];
+    const past = mk(hist, slot - hist.length * H4);
+    const first = how === HOWS[0] ? [] : [{ row: row(load, 0) }];
+    const c = await runLive(how === HOWS[0] ? [...past, row(load, 0)] : past,
+      [...first, ...ticks.map(({ b, k = 0, ...t }) => ({ row: row(b, k), ...t }))], { source: build({ alerts: true, ...o }), onTick: onTick && ((c, i) => onTick(c, i - first.length)) });
+    const sent = c.sent.slice(first.length).map((m) => m.filter((x) => / · (PLANNING|ACTIVE) · /.test(x)));
+    return { c, sent, n: sent.map((m) => m.length).join(','), early: c.sent.slice(0, first.length).flat().length };
+  };
+  const H = flat(60000, WARM, 50);
+  const long = { entry: 60000, stop: 59000, stage: 'Active' }, short = { dir: 'Short', entry: 60000, stop: 61000, stage: 'Active' };
+  // [name, settings, load bar with the old wick, a price through the level, a later bar that gaps over it, message]
+  const up = [60000, 61200, 59950, 60300], dn = [60000, 60050, 58800, 59700];
+  const CASES = [
+    ['long, stop 59000', long, [60000, 60250, 58500, 60200], 58900, [58800, 58900, 58700, 58850], /Stop crossed at 59000/],
+    ['short, stop 61000', short, [60000, 61500, 59750, 59800], 61100, [61200, 61300, 61100, 61150], /Stop crossed at 61000/],
+    ['long, stop moved to 60500', { ...long, curStop: 60500, hist: 60800 }, [60800, 61050, 60200, 61000], 60400, [60300, 60350, 60250, 60300], /Stop crossed at 60500/],
+    ['short, stop moved to 59500', { ...short, curStop: 59500, hist: 59200 }, [59200, 59800, 58950, 59000], 59600, [59700, 59750, 59650, 59700], /Stop crossed at 59500/],
+    ['long, target 61000', { ...long, target: 61000 }, up, 61100, [61300, 61400, 61250, 61300], /Target crossed at 61000/],
+    ['short, target 59000', { ...short, target: 59000 }, dn, 58900, [58700, 58750, 58600, 58700], /Target crossed at 59000/],
+    ['long, 1R/2R/3R', { ...long, target: 70000, alertR: true }, [60000, 63200, 59950, 60300], 63100, [63300, 63400, 63250, 63300], /1R crossed at 61000.*2R crossed at 62000.*3R crossed at 63000/],
+    ['short, 1R/2R/3R', { ...short, target: 50000, alertR: true }, [60000, 60050, 56800, 59700], 56900, [56700, 56750, 56600, 56700], /1R crossed at 59000.*2R crossed at 58000.*3R crossed at 57000/],
+    ['planning, entry 60500 above price', { entry: 60500, stop: 59000 }, [60000, 60700, 59950, 60200], 60600, [60800, 60900, 60750, 60800], /Entry crossed at 60500/],
+    ['planning, entry 59500 below price', { dir: 'Short', entry: 59500, stop: 61000 }, [60000, 60050, 59300, 59800], 59400, [59200, 59250, 59100, 59200], /Entry crossed at 59500/],
+  ];
+  for (const [name, { hist, ...o }, load, thru, gap, re] of CASES) for (const intrabar of [false, true]) {
+    const h = hist ? flat(hist, WARM, 50) : H, when = intrabar ? 'intrabar' : 'bar close', at = (c) => [...load.slice(0, 3), c];
+    for (const how of HOWS) {
+      // The old wick is on the bar at every update and at its close; then a new bar gaps over the level.
+      const r = await live(h, load, [{ b: load }, { b: load, confirmed: true }, { b: gap, k: 1, isnew: true }, { b: gap, k: 1, confirmed: true }], { ...o, intrabar }, how);
+      const m = r.sent.flat().join('');
+      check(r.early === 0 && r.n === (intrabar ? '0,0,1,0' : '0,0,0,1') && re.test(m) && (/gapped through/.test(m) || /1R/.test(m)),
+        `${when} · ${name} · ${how}: a wick from before the load sends nothing, the next bar's gap is sent once (${r.early ? 'sent at load; ' : ''}${r.n})`);
+    }
+    const r = await live(h, load, [{ b: load }, { b: at(thru) }, { b: load }, { b: at(thru) }, { b: load, confirmed: true }], { ...o, intrabar });
+    const m = r.sent.flat().join('');
+    check(r.n === (intrabar ? '0,1,0,0,0' : '0,0,0,0,1') && re.test(m) && !/gapped/.test(m), `${when} · ${name}: traded through AFTER the load, inside the old wick, and back — sent once (${r.n})`);
+  }
+
+  // THROUGH AT THE LOAD, though the last bar before it closed inside.
+  for (const intrabar of [false, true]) for (const how of HOWS) for (const L of [true, false]) {
+    const m = (b) => (L ? b : [120000 - b[0], 120000 - b[2], 120000 - b[1], 120000 - b[3]]);
+    const o = { ...(L ? long : short), intrabar }, load = m([60000, 60050, 58700, 58800]);
+    const tag = `${intrabar ? 'intrabar' : 'bar close'} · ${L ? 'long 58800 under a 59000' : 'short 61200 over a 61000'} stop at the load · ${how}`;
+    const back = m([60000, 60250, 58700, 60200]), again = m([60200, 60250, 58850, 58900]);
+    let said = false;
+    const r = await live(H, load, [{ b: load }, { b: back, confirmed: true }, { b: again, k: 1, isnew: true }, { b: again, k: 1, confirmed: true }], o, how,
+      (c, i) => { if (i === 0) said = last(c, 'k_preStop') === 1 && /already through the stop when this loaded/.test(panel(c)); });
+    check(r.sent[0].length + r.early === 0 && said, `${tag}: nothing sent, and the panel says so`);
+    check(r.n === (intrabar ? '0,0,1,0' : '0,0,0,1') && last(r.c, 'k_preStop') === 0, `${tag}: after a close back inside the next crossing is sent once (${r.n})`);
+  }
+  // The same for the target and the R ladder, all four behind price at the load.
+  for (const intrabar of [false, true]) for (const L of [true, false]) {
+    const m = (b) => (L ? b : [120000 - b[0], 120000 - b[2], 120000 - b[1], 120000 - b[3]]);
+    const o = { ...(L ? long : short), target: L ? 61500 : 58500, alertR: true, intrabar }, load = m([60000, 63200, 59950, 63100]);
+    const back = m([60000, 63200, 59950, 60200]), again = m([60200, 63200, 60100, 63100]);
+    const r = await live(H, load, [{ b: load }, { b: load }, { b: back, confirmed: true }, { b: again, k: 1, isnew: true }, { b: again, k: 1, confirmed: true }], o);
+    check(r.n === (intrabar ? '0,0,0,1,0' : '0,0,0,0,1') && /Target crossed.*1R crossed.*2R crossed.*3R crossed/.test(r.sent.flat()[0]),
+      `${intrabar ? 'intrabar' : 'bar close'} · ${L ? 'long' : 'short'}: target and 1R/2R/3R already behind price at the load send nothing until a close back inside, then once (${r.n})`);
+  }
+  {
+    const load = [58800, 60250, 58700, 60200], h = [...H, [60000, 60010, 58700, 58800]];
+    for (const how of HOWS) {
+      const r = await live(h, load, [{ b: load, confirmed: true }], long, how);
+      check(r.sent.flat().length + r.early === 0 && last(r.c, 'k_preStop') === 0, `the last bar closed through the stop but price is back inside at the load · ${how}: not flagged, nothing sent`);
+    }
+  }
+
+  // BETWEEN THE LOAD AND THE FIRST UPDATE, and between two updates.
+  for (const L of [true, false]) {
+    const m = (b) => (L ? b : [120000 - b[0], 120000 - b[2], 120000 - b[1], 120000 - b[3]]);
+    const o = { ...(L ? long : short), intrabar: true }, dir = L ? 'long' : 'short', load = m([60000, 60250, 58500, 60200]);
+    const a = await live(H, load, [{ b: m([60000, 60250, 58500, 58900]) }], o);
+    check(a.n === '1' && last(a.c, 'k_preStop') === 0, `${dir}: inside at the load and through on the first update — a crossing, not "already through" (${a.n})`);
+    const b = await live(H, load, [{ b: load }, { b: m([60000, 60250, 58300, 60100]) }], { ...o, stop: L ? 58400 : 61600 });
+    check(b.n === '0,1', `${dir}: the bar makes a new extreme through the stop between two updates and is back inside — sent (${b.n})`);
+    const c = await live(H, load, [{ b: m([58800, 58900, 58700, 58850]), k: 1, isnew: true }], o);
+    check(c.n === '1' && /gapped through/.test(c.sent[0][0]), `${dir}: no update until the next bar opens, gapped over the stop — sent (${c.n})`);
+  }
+
+  // ON THE MANUAL ENTRY AT THE LOAD.
+  {
+    const o = { entry: 60500, stop: 59000, intrabar: true }, load = [60000, 60700, 59950, 60500], at = (c) => ({ b: [...load.slice(0, 3), c] });
+    const a = await live(H, load, [at(60500), at(60550), at(60500), at(60520)], o);
+    check(a.n === '0,0,0,0', `price on the manual entry at the load, then only above it: not a crossing (${a.n})`);
+    const b = await live(H, load, [at(60500), at(60550), at(60450), at(60550)], o);
+    check(b.n === '0,0,1,0', `...then through to the other side: sent once (${b.n})`);
+  }
+
+  // ONCE PER LEVEL ACROSS ROLLBACKS. A bar that opened after the load, updated
+  // again and again with every level inside its range. Each latch must survive the
+  // rollback before the next update; declared `var`, it re-sends on every one.
+  {
+    const quiet = [60000, 60050, 59950, 60000], bars = (...b) => b.map((x, i) => ({ b: x, k: 1, isnew: i === 0 }));
+    const O = { ...long, target: 60800, alertR: true, intrabar: true };
+    const a = await live(H, quiet, bars([60000, 60850, 59990, 60850], [60000, 61100, 59990, 60000], [60000, 62100, 59990, 60000], [60000, 63100, 59990, 60000], [60000, 63100, 58900, 58900], [60000, 63100, 58900, 60000], [60000, 63100, 58900, 58900]), O);
+    const one = ['Target', '1R', '2R', '3R', 'Stop'];
+    check(a.n === '1,1,1,1,1,0,0' && one.every((w, i) => a.sent[i][0].includes(`${w} crossed`) && one.every((v, j) => j === i || !a.sent[i][0].includes(`${v} crossed`))),
+      `one bar, seven updates: target, 1R, 2R, 3R and stop are each sent on the update that crossed them and never again (${a.n})`);
+    const e = await live(H, quiet, bars([60000, 60600, 59990, 60600], [60000, 60600, 59990, 60400], [60000, 60600, 59990, 60600]), { entry: 60500, stop: 59000, intrabar: true });
+    check(e.n === '1,0,0', `one bar, three updates across the manual entry: sent once (${e.n})`);
+  }
+  note('Rollback is modelled from its documentation, not recorded from TradingView. See TRADINGVIEW-VALIDATION.md.');
+  await settleV8();
 }

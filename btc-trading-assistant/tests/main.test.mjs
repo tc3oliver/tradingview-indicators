@@ -40,6 +40,9 @@ export const plan = (o = {}) => {
   x = setBool(x, 'Use manual entry', entry > 0);
   x = setNum(x, '  Manual entry price', entry.toFixed(2));
   x = setNum(x, '  Actual fill price', entry.toFixed(2));
+  // An open position is described by what was filled, never by the planned size.
+  x = setNum(x, '  Actual quantity', String(o.fillQty ?? 0.1));
+  x = setNum(x, '  Current stop price (0 = initial stop)', (o.curStop ?? 0).toFixed(2));
   if ((o.stage ?? 'Planning') === 'Active' || o.posOpen) x = setBool(x, 'Position opened', true);
 
   // No stop price means the ATR stop, which is how the old grid expressed
@@ -508,14 +511,14 @@ export async function panelChecks() {
   check(/\bLONG\b/.test(wp), 'a direction appears only once the user has entered one');
   check(withPlan[0].includes('BTC TRADE PLAN'), '§16: with a plan on, the PLAN is the first thing on the panel');
   check(/4H CONTEXT/.test(wp) && /·/.test(wp), '§16: ...and the market context compresses to a single line');
-  for (const row of ['ENTRY', 'STOP', 'TARGET', 'POSITION', 'MAX LOSS', 'COST', 'BREAKEVEN', 'PRICE→ENTRY']) {
+  for (const row of ['ENTRY', 'STOP', 'TARGET', 'POSITION', 'LOSS AT STOP', 'COST', 'BREAKEVEN', 'PRICE→ENTRY']) {
     check(wp.includes(row), `Planning view shows ${row}`);
   }
   // Renamed from SIZE and RISK after a real screenshot: "SIZE 0.0139 BTC" reads
   // as the smaller number of the two, and "RISK" is the word every other row on
-  // the panel is also about. POSITION leads with the money; MAX LOSS says what
-  // the number actually is.
-  check(!/\bSIZE\b(?!\s+CAPPED)/.test(wp) && !/^RISK/m.test(wp), 'Decision says POSITION and MAX LOSS, not SIZE and RISK');
+  // the panel is also about. POSITION leads with the money; LOSS AT STOP says
+  // what the number actually is — an estimate at the stop's price, not a maximum.
+  check(!/\bSIZE\b(?!\s+CAPPED)/.test(wp) && !/^RISK/m.test(wp), 'Decision says POSITION and LOSS AT STOP, not SIZE and RISK');
   check(!/ATR \d/.test(wp.split('4H CONTEXT')[0].split('STOP')[1] ?? ''), 'the Decision stop row carries a percentage, not an ATR multiple');
   check(/DISCRETIONARY MODE/.test(wp), 'the disclaimer survives an entered plan');
   const leaked2 = FORBIDDEN.filter((w) => wp.toLowerCase().includes(w.toLowerCase()));
@@ -664,10 +667,10 @@ export async function instrumentChecks() {
   // position.
   const tiny = await run(rows.slice(-200), { source: symOverride(plan({ entry: ENTRY, stop: STOP, eq: 10, risk: 0.05 }), 'minQty', '0.001') });
   check(bser(tiny, 'qtyTooSmall').some((v) => v === 1), 'a size below the instrument minimum is flagged');
-  check(/below this instrument's minimum order/.test(readTable(tiny).join('\n')), '...and named on the panel');
+  check(/BELOW MINIMUM ORDER/.test(readTable(tiny).join('\n')), '...and named on the panel');
 
   // §24: printed and drawn levels sit on the instrument's tick grid.
-  check(/mtick = syminfo\.mintick/.test(RAW) && /math\.round\(p \/ mtick\) \* mtick/.test(RAW),
+  check(/mtick = syminfo\.mintick/.test(RAW) && /math\.floor\(p \/ mtick \+ 0\.5 \+ 1e-9\) \* mtick/.test(RAW),
     'levels are rounded to the instrument tick, written out so it is observable offline');
 }
 
@@ -684,14 +687,17 @@ function truth(o, entryLive, atr) {
   const isLong = (o.dir ?? 'Long') === 'Long';
   const s = isLong ? 1 : -1;
   const on = o.cost !== false;
-  const e = on ? (o.entryBp ?? 5) / 10000 : 0;
-  const x = on ? (o.exitBp ?? 5) / 10000 : 0;
+  // The switch decides whether costs enter the SIZE. The rates themselves are
+  // charged in every money figure whatever it says.
+  const e = (o.entryBp ?? 5) / 10000;
+  const x = (o.exitBp ?? 5) / 10000;
   const entry = (o.entry ?? 0) > 0 ? o.entry : entryLive;
   const stop = (o.stop ?? 0) > 0 ? o.stop : entry - s * (o.atrMult ?? 1.5) * atr;
   const dist = Math.abs(entry - stop);
   const costEntryU = entry * e;
   const costStopU = stop * x;
-  const riskPerUnit = dist + costEntryU + costStopU;
+  const lossPerUnit = dist + costEntryU + costStopU;
+  const riskPerUnit = on ? lossPerUnit : dist;
   const eq = o.eq ?? 10000;
   const budget = o.riskCash != null ? o.riskCash : eq * (o.risk ?? 1) / 100;
   const qtyRaw = budget / riskPerUnit;
@@ -702,7 +708,7 @@ function truth(o, entryLive, atr) {
   const netR = grossR - (costEntryU + target * x) / dist;
   return {
     entry, stop, dist, riskPerUnit, qty, budget,
-    actRisk: qty * riskPerUnit,
+    actRisk: qty * lossPerUnit,
     costStop: qty * (costEntryU + costStopU),
     costLoadR: (costEntryU + costStopU) / dist,
     bePx: isLong ? entry * (1 + e) / (1 - x) : entry * (1 - e) / (1 + x),
@@ -725,7 +731,7 @@ export async function plannerChecks() {
   const CASES = [
     { why: 'long · manual stop · costs on',            entry: ENTRY, stop: STOP, eq: 25000, risk: 2 },
     { why: 'short · manual stop · costs on',           dir: 'Short', entry: ENTRY, stop: ENTRY + DIST, eq: 25000, risk: 2 },
-    { why: 'long · costs OFF reproduces v1.0 exactly', entry: ENTRY, stop: STOP, eq: 25000, risk: 2, cost: false },
+    { why: 'long · costs out of sizing: v1.0 size      ', entry: ENTRY, stop: STOP, eq: 25000, risk: 2, cost: false },
     { why: 'short · costs OFF',                        dir: 'Short', entry: ENTRY, stop: ENTRY + DIST, eq: 25000, risk: 2, cost: false },
     { why: 'long · ATR stop · live entry',             eq: 25000, risk: 1 },
     { why: 'short · ATR stop · live entry',            dir: 'Short', eq: 25000, risk: 1 },
@@ -799,11 +805,9 @@ export async function plannerChecks() {
   // ...AND THROUGH THE STOP. The same plan with the stop moved into the range
   // the market trades through: on the bars that close beyond it the position is
   // past its invalidation, and the signed distance left to the stop is NEGATIVE
-  // (liveR + 1 < 0). main.pine takes math.abs() of it, so the panel prints a
-  // positive "TO STOP" that reads as room still left. That is a product defect,
-  // not a stale test, and it is not fixed here: this is the reproducible case
-  // for the change that will, recorded with today's behaviour and the expected
-  // one. When the product is fixed, known() fails and this becomes a check().
+  // (liveR + 1 < 0). main.pine used to take math.abs() of it, so the panel
+  // printed a positive "TO STOP" that read as room still left. This was carried
+  // as a known issue until the product was fixed; it is now a plain check.
   const lows = sample.map((r) => r.close).sort((a, b) => a - b);
   const breachStop = Math.round(lows[Math.floor(lows.length / 4)]);       // a quarter of the closes are below it
   const breachEntry = Math.ceil(Math.max(...sample.map((r) => r.high))) + DIST;
@@ -812,11 +816,8 @@ export async function plannerChecks() {
   const through = sample.map((r, k) => k).filter((k) => Number.isFinite(bl[k]) && Number.isFinite(bt[k]) && sample[k].close < breachStop);
   check(through.length > 0, `the scenario is real: ${through.length} of ${sample.length} bars close through a long stop at ${breachStop}`);
   check(through.every((k) => bl[k] < -1), '...and on every one of them live R is worse than -1R, as it should be');
-  check(through.every((k) => Math.abs(Math.abs(bl[k] + 1) - bt[k]) < 1e-9),
-    'CURRENT BEHAVIOUR: through the stop, distance-to-stop is the unsigned |liveR + 1|');
-  known(through.every((k) => Math.abs((bl[k] + 1) - bt[k]) < 1e-9),
-    'EXPECTED: through the stop, distance-to-stop is signed (liveR + 1 < 0), so it cannot read as room left',
-    'main.pine toStopR uses math.abs(close - stopPx)');
+  check(through.every((k) => bt[k] < 0 && Math.abs((bl[k] + 1) - bt[k]) < 1e-9),
+    'through the stop, distance-to-stop is signed (liveR + 1 < 0), so it cannot read as room left');
 
   // §11: live P&L, gross and net, against simulation.
   const i = sample.length - 1, px = sample[i].close;
@@ -846,6 +847,7 @@ export async function plannerChecks() {
 // §12 PLAN ALERTS. Observed through the fired/suppressed counters rather than
 // through the runtime's alert plumbing, because what needs proving is the
 // DUPLICATE GUARD, and a counter is a direct measurement of it.
+const planCfg = (o) => plan(o);
 export async function alertChecks() {
   section('§12 PLAN ALERTS — fire once per level, and only for the current stage');
 
@@ -854,6 +856,11 @@ export async function alertChecks() {
   const mid = (Math.min(...sample.map((r) => r.low)) + Math.max(...sample.map((r) => r.high))) / 2;
   const lvl = Math.round(mid);
   const base = { entry: lvl, stop: lvl * 0.98, eq: 25000, risk: 1 };
+  // Alerts exist on realtime bars only, and history changes no alert state —
+  // tests/plan.test.mjs covers that boundary. Here every bar of the sample is
+  // declared realtime, so the once-per-level behaviour can be watched over
+  // hundreds of bars.
+  const plan = (o) => rewrite(planCfg(o), /^alRT(\s+)= barstate\.isrealtime$/m, 'alRT$1= true', 'alRT');
 
   const off = await run(sample, { source: plan({ ...base }) });
   check(ser(off, 't_alFire').at(-1) === 0, 'with plan alerts off, nothing fires');
@@ -884,18 +891,18 @@ export async function alertChecks() {
   const planMsgs = (cap.alerts ?? []).map((a) => a.message).filter((m) => m.startsWith('BTC Trading Assistant · '));
   check(planMsgs.length > 0, `plan alerts are actually delivered, not merely spelled (${planMsgs.length} captured)`);
   const first = planMsgs[0] ?? '';
-  check(/^BTC Trading Assistant · PLANNING · LONG · Entry touched at [\d,.]+$/.test(first),
+  check(/^BTC Trading Assistant · PLANNING · LONG · Entry crossed at [\d,.]+/.test(first),
     `the delivered message names product, stage, direction, level and price — "${first}"`);
 
   const capActive = await run(sample, { source: plan({ ...base, alerts: true, stage: 'Active' }), alertMode: 'historical' });
   const activeMsgs = (capActive.alerts ?? []).map((a) => a.message).filter((m) => m.startsWith('BTC Trading Assistant · '));
   check(activeMsgs.some((m) => m.includes('ACTIVE ·')), 'ACTIVE messages say ACTIVE, so an alert cannot be read as the wrong stage');
-  check(!activeMsgs.some((m) => m.includes('Entry touched')), 'ACTIVE never delivers an entry alert for a position already taken');
-  check(!planMsgs.some((m) => m.includes('Stop touched')), '...and PLANNING never delivers a stop alert for a trade not yet entered');
+  check(!activeMsgs.some((m) => m.includes('Entry crossed')), 'ACTIVE never delivers an entry alert for a position already taken');
+  check(!planMsgs.some((m) => m.includes('Stop crossed')), '...and PLANNING never delivers a stop alert for a trade not yet entered');
   const ladderMsgs = activeMsgs.concat((await run(sample, { source: plan({ ...base, alerts: true, stage: 'Active', alertR: true }), alertMode: 'historical' })).alerts?.map((a) => a.message) ?? []);
-  check(ladderMsgs.some((m) => /(Stop|Target|1R|2R|3R) touched at/.test(m)), 'exit alerts name which level was touched');
-  check(/barstate\.isconfirmed and not na\(lvl\)/.test(RAW),
-    'touches are evaluated on confirmed bars, so an intrabar wick that closes back inside does not fire');
+  check(ladderMsgs.some((m) => /(Stop|Target|1R|2R|3R) crossed at/.test(m)), 'exit alerts name which level was touched');
+  check(/^alEval\s+= alRT and \(alIntrabar or barstate\.isconfirmed\)$/m.test(RAW),
+    'by default a level is judged on the confirmed bar; judging the forming bar is an explicit choice');
 
   // The 4H context alerts from v1.0 are untouched.
   check(/alert\(txt, alert\.freq_once_per_bar_close\)/.test(RAW), 'the confirmed 4H context alerts are unchanged');
@@ -1216,17 +1223,22 @@ export async function scaleAlignmentChecks() {
   // The row and the line must read the same variable through the same rounding.
   // If these ever diverge the panel becomes a caption for a drawing somewhere
   // else, which is indistinguishable on screen from the scale bug above.
+  // Entry, stop and target are snapped to the tick ONCE, where they are defined,
+  // so the row and the line both read the bare variable. Break-even is derived,
+  // and is snapped where it is shown.
   const LEVELS = [
     ['ENTRY', 'entryPx', 'lnEntry'],
-    ['STOP', 'stopPx', 'lnStop'],
+    ['STOP', 'stopNow', 'lnStop'],
     ['TARGET', 'tgtPx', 'lnTgt'],
-    ['BREAKEVEN', 'bePx', 'lnBE'],
+    ['BREAKEVEN', 'rt\\(bePx\\)', 'lnBE'],
   ];
   for (const [row, v, handle] of LEVELS) {
-    const printed = new RegExp(`addRow\\(dash, r, "${row}", px\\(rt\\(${v}\\)\\)`).test(RAW);
-    const drawn = new RegExp(`${handle}\\s*:= lvlLine\\(${handle},\\s*lineL,[^\\n]*\\brt\\(${v}\\)`).test(RAW);
-    check(printed && drawn, `${row}: the panel prints rt(${v}) and the line is drawn at rt(${v}) — one value, two renderings`);
+    const printed = new RegExp(`addRow\\(dash, r, "${row}", px\\(${v}\\)`).test(RAW);
+    const drawn = new RegExp(`${handle}\\s*:= lvlLine\\(${handle},\\s*lineL,[^\\n]*\\? ${v} : na`).test(RAW);
+    check(printed && drawn, `${row}: the panel prints ${v.replace(/\\/g, '')} and the line is drawn at the same expression — one value, two renderings`);
   }
+  check(/^entryPx\s+= posOpen \? posPx\(fillIn\) : rt\(/m.test(RAW) && /^stopPx\s+= rtStop\(/m.test(RAW) && /^tgtPx\s+= planOK \? posPx\(rt\(/m.test(RAW),
+    'entry, stop and target are snapped to the tick where they are defined, before anything is computed from them');
 
   // ---- and they agree numerically on a known plan --------------------------
   // Offline syminfo.mintick is na, so rt() is the identity here: what this

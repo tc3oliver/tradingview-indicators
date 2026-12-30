@@ -1,5 +1,92 @@
 # Changelog
 
+## Unreleased
+
+### Trade and alert correctness
+
+An open position is described by what was filled, the money figures are computed
+from prices and quantities that can be ordered, and an alert means that something
+just happened.
+
+**Changed — you will need to act on these**
+
+- **`Position opened` now needs `Actual quantity` as well as `Actual fill
+  price`.** Until both are set the panel asks for them and computes nothing. The
+  planned size is no longer used for an open position: it moved whenever equity,
+  Risk (%), Max exposure or the ATR stop changed, so a position could "resize"
+  without a trade.
+- **Recreate any plan alert you have running.** Alert behaviour and message
+  format changed (below), and TradingView runs an alert on the settings it was
+  created with.
+- **`Include costs in position sizing` now changes the size only.** Switched
+  off, net P&L, break-even and the loss at the stop used to drop the costs too —
+  "net" P&L was the gross figure. The two rates are now charged in every money
+  figure whatever the switch says, and stay editable when it is off.
+
+**Fixed — position**
+
+- In ACTIVE, quantity is the typed fill and 1R is `|fill − initial stop|`, fixed.
+  The ATR stop no longer moves an open position's stop or its R; it is a planning
+  aid and is ignored once the position is open.
+- New `Current stop price`. Moving it changes `AT STOP NOW` — the estimated
+  result if the stop fills, which is positive for a stop trailed past break-even —
+  and never changes R. `INITIAL RISK`, `AT STOP NOW`, `LIVE` and `NET P&L` are
+  four separate rows.
+- `TO STOP` is signed. A position 0.5R through its stop read `0.5R`, exactly as
+  one 0.5R away from it did; it now reads `THROUGH by 0.5R`.
+- Entry, stop and target are snapped to the tick before anything is computed, so
+  size, risk, drawing, alert and panel use one set of prices. The stop rounds
+  away from entry. The average fill is never rounded.
+- The planned quantity is rounded down to the exchange's order step and the loss,
+  notional and cost are recomputed from it. Below one step the panel says the
+  order cannot be placed and shows no position. With no step reported it says
+  `STEP UNKNOWN`; `Quantity step` lets you supply one.
+- A custom target on the wrong side of entry says so instead of going blank.
+- Entry and target always round half a tick up. On a 0.1 tick, 59999.95 became
+  59999.9 because the division lands just under the half. The stop still rounds
+  away from entry.
+- An ATR stop or an R ladder that would land at or below zero is withheld.
+- `MAX LOSS` is now `LOSS AT STOP`, marked as an estimate, with the caveat that a
+  gap or slippage loses more. Cost and P&L rows are marked `excl. funding`.
+
+**Fixed — alerts**
+
+- Historical bars no longer consume an alert. The once-per-level guard used to
+  latch on every bar, so a level touched anywhere in the loaded history never
+  alerted in realtime.
+- A bar that gaps over the stop or target now alerts. The old test required the
+  level to lie inside the bar's range.
+- A market-following entry and an ATR stop no longer alert. The first is inside
+  its own bar by definition and the second re-armed every bar.
+- Everything crossed in one evaluation is one message, stop first; a stop and a
+  target together are marked as order unknown. That is one message per bar at most
+  at `Bar close`; at `Intrabar` each update is an evaluation, so a bar can send
+  more than one. Messages carry entry, stop and quantity.
+- Price already through a level when the script loads is reported on the panel
+  and is not sent as a new event. It is re-armed when a realtime bar closes back
+  on the untouched side, so a stop that is recovered and then broken again does
+  alert. Stop, target and 1R / 2R / 3R all behave this way.
+- The bar that was forming when the script loaded is judged only on what trades
+  after the load. Loading, or changing any setting, used to report a wick from
+  earlier in that bar as a new crossing. Bars that open later are still judged on
+  their whole range, gaps included.
+
+**Added**
+
+- `Alert timing`: `Bar close (confirmed)`, the default, or `Intrabar (as price
+  trades)`. The once-per-level latches are `varip` so a realtime rollback cannot
+  re-arm them between ticks.
+- `Show margin and estimated liquidation`, off by default: margin at a given
+  leverage and an estimated isolated-margin liquidation price, with a warning
+  when the stop is at or beyond it. Formula and limits are in the README.
+
+**Not added, deliberately**
+
+- No funding input: it needs a holding period and a rate nobody knows in advance.
+- No separate slippage input: it is already part of the two per-side cost rates.
+- No automatic trailing stop: a stop that moves by itself is what made the ATR
+  stop wrong for an open position. `Current stop price` is typed.
+
 ## 1.2.5
 
 Code hardening for the reported misalignment. v1.2.4 diagnosed it and changed no
