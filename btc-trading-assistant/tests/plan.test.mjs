@@ -11,7 +11,7 @@
 // definition of the quantity — a simulated exit, a rounding rule — never by
 // reading back an intermediate value of the script under test.
 
-import { run, ser, bser, check, note, section, readTable, RAW } from './harness.mjs';
+import { run, ser, bser, check, note, section, readTable, RAW, BASE, rows, extMaster, enable, wire, asMode } from './harness.mjs';
 import { plan } from './main.test.mjs';
 
 // ------------------------------------------------------------------ bars ----
@@ -478,6 +478,60 @@ export async function planChecks() {
     check(!/MAX LOSS/i.test(body), 'the words "max loss" appear nowhere in the script');
     check(/a gap or slippage loses more/.test(panel(closed)) && /excl\. funding/.test(panel(closed)), 'the panel says a stop can fill worse than its price, and that funding is not included');
     note('NOT VERIFIED OFFLINE: tick-by-tick rollback on a realtime bar, and delivery by a server-side alert. See TRADINGVIEW-VALIDATION.md.');
+  }
+
+  // ============================================================ row budget ==
+  // The panel is a table declared with TBL_ROWS rows; a row written past the end
+  // is silently dropped, and the first to go is the closing disclaimer. Measured
+  // on the committed dataset at its busiest bar, with a full plan, margin and
+  // alerts on and every warning showing.
+  //
+  // Detailed must fit. Debug with all four adapters already ran to 81 rows before
+  // the position and alert fields existed — a standing overflow that is not this
+  // change's to fix — so it is held at 81: a row added to the plan block from now
+  // on fails here instead of pushing more of the panel off the end.
+  section('PANEL — the plan block does not grow the table');
+  {
+    const TBL = +RAW.match(/^TBL_ROWS = (\d+)$/m)[1], DEBUG_BEFORE = 81;
+    const probe = await run(rows, { source: BASE });
+    const an = ser(probe, 't_anomCount'), ch = bser(probe, 'changed'), ev = ser(probe, 't_evCount');
+    const score = (i) => (an[i] || 0) * 100 + (ch[i] || 0) * 10 + (ev[i] || 0);
+    let busy = 0; for (let i = 0; i < an.length; i++) if (score(i) > score(busy)) busy = i;
+    const data = rows.slice(0, busy + 1), px = data.at(-1).close;
+    const adapters = (src) => {
+      let w = extMaster(bool(src, '  Long and short liquidations share one source and unit', true));
+      for (const l of ['long-liquidation', 'short-liquidation', 'funding', 'ETF flow']) w = enable(w, l);
+      w = wire(w, 'Long liquidations', 'extLiqL    = math.abs(close - close[1]) * volume');
+      w = wire(w, 'Short liquidations', 'extLiqS    = math.abs(high - low) * volume * 0.7');
+      w = wire(w, 'Aggregated funding rate', 'extFunding = (close - ta.sma(close, 20)) / ta.sma(close, 20) * 0.05');
+      return wire(w, 'US spot BTC ETF net flow', 'extEtf     = (close - close[1]) * 100.0');
+    };
+    const FULL = {
+      // Price is below the stop: through the stop, through at load, stop beyond liquidation.
+      'ACTIVE': { entry: Math.round(px * 1.05), stop: Math.round(px * 1.02), curStop: Math.round(px * 1.03), stage: 'Active', target: Math.round(px * 1.2), alerts: true, alertR: true, posLev: 125 },
+      // A stop so tight the exposure cap binds.
+      'PLANNING': { entry: Math.round(px * 0.99), stop: Math.round(px * 0.989), eq: 100000, risk: 5, lev: 1, alerts: true, alertR: true, posLev: 125 },
+    };
+    note(`busiest bar: index ${busy} of ${an.length} — ${an[busy]} anomalies, ${ev[busy]} events`);
+    for (const [name, o] of Object.entries(FULL)) {
+      const used = {};
+      for (const mode of ['Decision', 'Detailed', 'Debug']) {
+        const c = await run(data, { source: asMode(adapters(build(o)), mode) });
+        used[mode] = ser(c, 't_rowsUsed').at(-1);
+        if (mode === 'Detailed') {
+          const p = panel(c);
+          if (name === 'ACTIVE') check(/STOP \| initial [\d,.]+ +· +current [\d,.]+/.test(p) && /INITIAL RISK \|[^|]*at stop now/.test(p) && /LIVE \| [^|]*net [^|]*gross/.test(p) && /STOP BLOCKED BY LIQ/.test(p) && /THROUGH STOP AT LOAD/.test(p) && /stop THROUGH by/.test(p),
+            'Detailed ACTIVE: initial and current stop each labelled, initial risk and at-stop-now each labelled, and the liquidation, through-stop and through-at-load warnings all still present');
+          else check(/REQUIRED LEVERAGE \|[^|]*margin [^|]*est\. liq/.test(p) && /SIZE CAPPED/.test(p) && /RECREATE ALERT IF EDITED/.test(p), 'Detailed PLANNING: margin and liquidation ride on the leverage row; the cap and the recreate-the-alert reminder are still shown');
+        }
+      }
+      check(used.Detailed <= TBL, `${name}, everything on: Detailed uses ${used.Detailed} of ${TBL} table rows (Decision ${used.Decision})`);
+      check(used.Debug <= DEBUG_BEFORE, `${name}, everything on: Debug uses ${used.Debug} rows — no more than the ${DEBUG_BEFORE} it used before the plan block changed`);
+    }
+    const unmoved = await go(flat(1000, WARM), { entry: 1000, stop: 950, stage: 'Active', mode: 'Detailed' });
+    check(/STOP \| 950/.test(panel(unmoved)) && !/current/.test(panel(unmoved)) && /AT INITIAL/.test(panel(unmoved)), 'Detailed: an unmoved stop is one price, marked AT INITIAL — not two stops');
+    const tiny = await go(flat(60000, WARM, 300), { entry: 60000, stop: 58000, eq: 100, risk: 1, minQty: 0.001, mode: 'Detailed' });
+    check(/SIZE \| cannot be ordered/.test(panel(tiny)) && /BELOW MIN ORDER/.test(panel(tiny)), 'Detailed: a size below the minimum is still said to be unorderable');
   }
 
   // LET V8 FINISH BEFORE THE RUNNER EXITS. This section compiles the whole

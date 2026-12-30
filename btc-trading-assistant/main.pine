@@ -2487,40 +2487,45 @@ if showTable and barstate.islast
             r += 1
             measRow(dash, r, "ENTRY", px(entryPx), "")
             r += 1
-            measRow(dash, r, planActive ? "INITIAL STOP" : "INVALIDATION", px(stopPx) + "  (" + stopPctTxt + ")", atrStopOn ? "ATR STOP" : "MANUAL STOP")
+            // ROW BUDGET. This block is held at the thirteen rows it had before
+            // the position and alert fields were added, because Debug already
+            // runs past TBL_ROWS with every adapter on. New facts ride in cells
+            // that were empty; each keeps its own label.
+            //
+            // One stop row. Two labelled prices only when the stop has moved, so
+            // an unmoved stop cannot read as two different stops.
+            measRow(dash, r, planActive ? "STOP" : "INVALIDATION", (stopMoved ? "initial " + px(stopPx) + "  ·  current " + px(stopNow) : px(stopPx)) + "  (" + stopPctTxt + ")", atrStopOn ? "ATR STOP" : stopMoved ? "MOVED" : planActive ? "AT INITIAL" : "MANUAL STOP")
             r += 1
-            if planActive
-                measRow(dash, r, "CURRENT STOP", px(stopNow) + "  ·  at stop " + susd(stopPnl) + " est.", stopMoved ? "MOVED" : "AT INITIAL")
-                r += 1
             measRow(dash, r, "TARGET", tgtOK ? px(tgtPx) + "  (" + tgtRTxt + ")" : tgtWrong ? tgtWrongTxt : "not set", useCustomTgt ? "CUSTOM TARGET" : "R MULTIPLE")
             r += 1
             measRow(dash, r, "RISK PER UNIT", str.tostring(lossPerUnit, "#.##") + "  = stop " + str.tostring(stopDist, "#.##") + " + cost " + str.tostring(costEntryU + costStopU, "#.##"), planActive ? "" : costOn ? "COSTS IN SIZING" : "COSTS NOT IN SIZING")
             r += 1
-            measRow(dash, r, "SIZE", qtyTooSmall ? tooSmallTxt : qtyTxt + "  (" + usd(notional) + ")" + (stepTxt == "" ? "" : "  ·  " + stepTxt), qtyTooSmall ? "BELOW MIN ORDER" : "")
+            measRow(dash, r, "SIZE", qtyTooSmall ? "cannot be ordered  ·  sizes to " + qtyFmt(qtyIdeal) + ", minimum " + qtyFmt(qtyStep) : qtyTxt + "  (" + usd(notional) + ")" + (stepTxt == "" ? "" : "  ·  " + stepTxt), qtyTooSmall ? "BELOW MIN ORDER" : "")
             r += 1
-            measRow(dash, r, planActive ? "INITIAL RISK" : "LOSS AT STOP", usd(actRisk) + " est. = " + riskPctTxt + (planActive ? "" : "  (asked " + usd(riskBudget) + ")"), planActive ? "" : capped ? "SIZE CAPPED" : "FULL BUDGET")
+            // Two money figures, two labels: what the INITIAL stop risks, and
+            // what the stop is worth where it sits now.
+            measRow(dash, r, planActive ? "INITIAL RISK" : "LOSS AT STOP", usd(actRisk) + " est. = " + riskPctTxt + (planActive ? "  ·  at stop now " + susd(stopPnl) + " est." : "  (asked " + usd(riskBudget) + ")"), planActive ? (stopPnl >= 0 ? "GAIN LOCKED" : "") : capped ? "SIZE CAPPED" : "FULL BUDGET")
             r += 1
-            wideRow(dash, r, "  " + STOP_CAVEAT + " · funding not included", cZebra, szRef)
-            r += 1
-            measRow(dash, r, "COST IF STOPPED", usd(costStop) + "  (" + costTxt + ")", "")
+            measRow(dash, r, "COST IF STOPPED", usd(costStop) + "  (" + costTxt + ")  ·  excl. funding", "GAP CAN LOSE MORE")
             r += 1
             measRow(dash, r, "BREAK-EVEN", px(rt(bePx)) + "  (" + (na(beBp) ? "n/a" : str.tostring(beBp, "#.#") + " bp") + ")", "")
             r += 1
+            // The leverage row. PLANNING: what the size demands, with the margin
+            // estimate appended when it is on. ACTIVE: the size is a fact, so
+            // the row exists only to carry the margin estimate.
+            levTxt = levOn ? "margin " + usd(margin) + " at " + str.tostring(levIn, "#.#") + "x  ·  est. liq " + liqTxt : ""
             if not planActive
-                measRow(dash, r, "REQUIRED LEVERAGE", str.tostring(reqLev, "#.##") + "x  (cap " + str.tostring(maxLev, "#.#") + "x)", capped ? "CAPPED" : "WITHIN CAP")
+                measRow(dash, r, "REQUIRED LEVERAGE", str.tostring(reqLev, "#.##") + "x  (cap " + str.tostring(maxLev, "#.#") + "x)" + (levOn ? "  ·  " + levTxt : ""), liqWarn ? "STOP BLOCKED BY LIQ" : capped ? "CAPPED" : "WITHIN CAP")
                 r += 1
-            if levOn
-                measRow(dash, r, "MARGIN / LIQUIDATION", usd(margin) + " at " + str.tostring(levIn, "#.#") + "x isolated  ·  est. liq " + liqTxt, liqWarn ? "STOP BEYOND LIQ" : "ESTIMATE")
+            else if levOn
+                measRow(dash, r, "MARGIN / LIQUIDATION", levTxt, liqWarn ? "STOP BLOCKED BY LIQ" : "ESTIMATE")
                 r += 1
             measRow(dash, r, "1R / 2R / 3R", px(r1) + " / " + px(r2) + " / " + px(r3), "")
             r += 1
             measRow(dash, r, "LIVE", rStr(liveR) + "  ·  net " + susd(livePnlNet) + "  ·  gross " + susd(livePnlGross), planActive ? "ACTIVE" : "PLANNING")
             r += 1
-            measRow(dash, r, "DISTANCE", "stop " + toStopTxt + (tgtOK ? "  ·  target " + toTgtTxt : "") + "  ·  entry " + rStr(toEntryR), "")
+            measRow(dash, r, "DISTANCE", "stop " + toStopTxt + (tgtOK ? "  ·  target " + toTgtTxt : "") + "  ·  entry " + rStr(toEntryR) + (alertsOn ? "  ·  alerts " + (alIntrabar ? "intrabar" : "bar close") : ""), not alertsOn ? "" : preStop ? "THROUGH STOP AT LOAD" : preTgt ? "THROUGH TGT AT LOAD" : "RECREATE ALERT IF EDITED")
             r += 1
-            if alertsOn
-                measRow(dash, r, "PLAN ALERTS", alertNote + (preTxt == "" ? "" : "  ·  " + preTxt), alPlanning or alLive ? "ARMED" : "IDLE")
-                r += 1
 
         // --- DATA HEALTH, split by what can actually be measured ---
         wideRow(dash, r, "DATA HEALTH — timestamp-verified (lag is measured)", cSubBg, szRef)
