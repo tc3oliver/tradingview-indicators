@@ -1,4 +1,5 @@
 import { results } from './harness.mjs';
+import { datasetChecks } from './dataset.test.mjs';
 import { differential, plannerDifferential } from './differential.test.mjs';
 import {
   sourceChecks, timeframeChecks, independenceChecks, dataHonestyChecks,
@@ -13,6 +14,7 @@ console.log('='.repeat(94));
 console.log('BTC Trading Assistant — offline verification');
 console.log('='.repeat(94));
 
+await datasetChecks();
 await sourceChecks();
 await differential();
 await plannerDifferential();
@@ -33,6 +35,7 @@ await planChecks();
 await contextChecks();
 
 console.log(`\n${'='.repeat(94)}`);
-console.log(`${results.pass} passed, ${results.fail} failed`);
+console.log(`${results.pass} passed, ${results.fail} failed, ${results.known.length} known issue(s)`);
+if (results.known.length) { console.log('\nknown issues (reproduced, not failures):'); for (const k of results.known) console.log('  - ' + k); }
 if (results.fail) { console.log('\nfailures:'); for (const f of results.failures) console.log('  - ' + f); }
 process.exit(results.fail ? 1 : 0);

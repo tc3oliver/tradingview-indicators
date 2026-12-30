@@ -40,7 +40,7 @@
 // two different questions and calling the answer a pass.
 
 import {
-  rows, run, ser, eq, check, note, section, fin,
+  rows, run, ser, eq, check, note, section, fin, ENTRY, STOP, DIST,
   BASE, BASELINE, BASELINE_PLANNER, rewrite, enable, extMaster, wire, asMode, setConst, decode, unpack, bser,
 } from './harness.mjs';
 
@@ -225,11 +225,11 @@ export async function plannerDifferential() {
   const CASES = [
     { dir: 'Long',  entry: 0,     stop: 0,     eq: 10000,  risk: 1.0,  lev: 1.0,  why: 'live entry, ATR stop, cap loose' },
     { dir: 'Short', entry: 0,     stop: 0,     eq: 10000,  risk: 1.0,  lev: 1.0,  why: 'short, live entry, ATR stop' },
-    { dir: 'Long',  entry: 60000, stop: 58000, eq: 25000,  risk: 2.0,  lev: 3.0,  why: 'pinned entry and stop' },
-    { dir: 'Short', entry: 60000, stop: 62000, eq: 25000,  risk: 2.0,  lev: 3.0,  why: 'short, pinned' },
-    { dir: 'Long',  entry: 60000, stop: 59950, eq: 100000, risk: 5.0,  lev: 1.0,  why: 'tight stop — leverage cap binds' },
-    { dir: 'Short', entry: 60000, stop: 60050, eq: 100000, risk: 5.0,  lev: 1.0,  why: 'short, tight stop — cap binds' },
-    { dir: 'Long',  entry: 60000, stop: 61000, eq: 10000,  risk: 1.0,  lev: 1.0,  why: 'stop on the wrong side — plan voided' },
+    { dir: 'Long',  entry: ENTRY, stop: STOP, eq: 25000,  risk: 2.0,  lev: 3.0,  why: 'pinned entry and stop' },
+    { dir: 'Short', entry: ENTRY, stop: ENTRY + DIST, eq: 25000,  risk: 2.0,  lev: 3.0,  why: 'short, pinned' },
+    { dir: 'Long',  entry: ENTRY, stop: ENTRY - 50, eq: 100000, risk: 5.0,  lev: 1.0,  why: 'tight stop — leverage cap binds' },
+    { dir: 'Short', entry: ENTRY, stop: ENTRY + 50, eq: 100000, risk: 5.0,  lev: 1.0,  why: 'short, tight stop — cap binds' },
+    { dir: 'Long',  entry: ENTRY, stop: ENTRY + DIST / 2, eq: 10000,  risk: 1.0,  lev: 1.0,  why: 'stop on the wrong side — plan voided' },
     { dir: 'Long',  entry: 0,     stop: 0,     eq: 500,    risk: 0.25, lev: 10.0, why: 'small account, high cap' },
   ];
 

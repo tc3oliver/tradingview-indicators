@@ -6,8 +6,8 @@
 // returns the chart's own series with no error, so a suite built that way would
 // pass while testing nothing.
 //
-// Symbols are therefore served by a BaseProvider subclass reading locally
-// recorded Binance data. Cross-symbol request.security then resolves offline and
+// Symbols are therefore served by a BaseProvider subclass reading a local
+// dataset (synthetic by default — see tests/fixtures/synthetic.mjs). Cross-symbol request.security then resolves offline and
 // honours lookahead and the [1] offset.
 
 import { PineTS, BaseProvider } from 'pinets';
@@ -131,6 +131,18 @@ export const allRows = loadRows();
 export const N_DEFAULT = +(process.env.BARS ?? 1500);
 export const rows = allRows.slice(-N_DEFAULT).filter((r) => r.spotClose != null);
 
+// Plan levels for the tests that pin them, DERIVED from the dataset. They used
+// to be typed in (entry 60,000, stop 58,000), which was only a valid long plan
+// while the market happened to trade above 58,000: once it did not, a live
+// entry sat below its own stop and the plan was — correctly — voided.
+// STOP is below every low in the window, so a long plan built on it is valid on
+// every bar whatever the data does; the rest is laid out from it in the old
+// proportions (a stop 1/30 under the entry, a target 2.5 stop distances above).
+export const STOP = Math.floor(Math.min(...rows.map((r) => r.low)) * 0.95 / 100) * 100;
+export const DIST = Math.max(100, Math.round(STOP / 29 / 100) * 100);
+export const ENTRY = STOP + DIST;
+export const TARGET = ENTRY + 2.5 * DIST;
+
 const H4 = 4 * 3600_000;
 const bar = (t, o, h, l, c, v) => ({
   openTime: t, open: o, high: h, low: l, close: c, volume: v, closeTime: t + H4 - 1,
@@ -253,13 +265,24 @@ export const readTable = (ctx) => {
 };
 
 // ------------------------------------------------------------- reporting ----
-export const results = { pass: 0, fail: 0, failures: [] };
+export const results = { pass: 0, fail: 0, failures: [], known: [] };
 let n = 0;
 export const check = (ok, msg) => {
   n += 1;
   if (ok) results.pass += 1;
   else { results.fail += 1; results.failures.push(msg); }
   console.log(`${String(n).padStart(3)}. ${ok ? '✅' : '❌'} ${msg}`);
+  return ok;
+};
+// A KNOWN PRODUCT DEFECT, kept as a reproducible case. `ok` is the assertion the
+// product SHOULD satisfy and currently does not. While it is false the run
+// reports it and still exits 0; the moment it turns true the run FAILS, so the
+// fix cannot land without this being promoted to a plain check().
+export const known = (ok, msg, why) => {
+  n += 1;
+  if (ok) { results.fail += 1; results.failures.push(`${msg} — recorded as a known issue but now holds: make it a check()`); }
+  else results.known.push(`${msg} (${why})`);
+  console.log(`${String(n).padStart(3)}. ${ok ? '❌ no longer reproduces:' : '⚠️  KNOWN ISSUE'} ${msg}`);
   return ok;
 };
 export const note = (txt) => console.log(`       ${txt}`);
