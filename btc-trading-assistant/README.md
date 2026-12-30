@@ -555,8 +555,10 @@ Do not commit, attach or upload what `npm run fetch` writes. Binance's
 default dataset is generated instead.
 
 Each section of the Pine suite runs in its own process, because the offline
-runtime does not release the memory of a finished run. One section on its own:
-`node tests/run.mjs plannerChecks` (the names are listed in `tests/run.mjs`).
+runtime does not release the memory of a finished run. Up to four run at once,
+and their output is printed in section order; `SECTIONS_AT_ONCE=1` runs them one
+after another. One section on its own: `node tests/run.mjs plannerChecks` (the
+names are listed in `tests/run.mjs`).
 
 A check that reproduces a known product defect is reported as `KNOWN ISSUE`
 and does not fail the run; it fails the day the defect stops reproducing, so

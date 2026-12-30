@@ -1042,15 +1042,13 @@ async function adapterChecks() {
   check(/INSUFFICIENT SAMPLE/.test(pc.row('ETF 5 CAL-DAY')) && !/NORMAL/.test(pc.row('ETF 5 CAL-DAY')), `...and the row says INSUFFICIENT SAMPLE (${pc.row('ETF 5 CAL-DAY')})`);
 }
 
-const GROUPS = [parityChecks, repaintChecks, windowChecks, slotChecks, syncChecks, normChecks, injectionChecks, sourceChecks, trendChecks,
+export const GROUPS = [parityChecks, repaintChecks, windowChecks, slotChecks, syncChecks, normChecks, injectionChecks, sourceChecks, trendChecks,
   oiEventChecks, trendEventChecks, priceChecks, adapterChecks];
-// `only`: group numbers to run, for working on one group at a time.
-export async function contextChecks(only = []) {
-  for (const [k, g] of GROUPS.entries()) if (only.length === 0 || only.includes(k + 1)) await g();
-}
 
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
-  await contextChecks(process.argv.slice(2).map(Number));
+  // Group numbers to run, for working on one group at a time; none means all.
+  const only = process.argv.slice(2).map(Number);
+  for (const [k, g] of GROUPS.entries()) if (only.length === 0 || only.includes(k + 1)) await g();
   console.log(`\n${results.pass} passed, ${results.fail} failed`);
   if (results.fail) { console.log('\nfailures:'); for (const f of results.failures) console.log('  - ' + f); }
   process.exit(results.fail ? 1 : 0);

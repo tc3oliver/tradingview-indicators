@@ -199,7 +199,17 @@ export function makeProvider(byTf, opts = {}) {
 
 // `opts.byTf` supplies extra timeframes; without it the chart series is served
 // for every request, which is correct when the chart already runs at 4H.
-export const run = async (src, opts = {}) => {
+//
+// The runtime is deterministic and nothing here writes to a finished run, so
+// one input is run once per process and every check on it shares the result.
+// The key is everything that reaches the runtime.
+const ran = new Map();
+export const run = (src, opts = {}) => {
+  const key = createHash('sha256').update(JSON.stringify([src, { ...opts, source: opts.source ?? BASE }])).digest('hex');
+  if (!ran.has(key)) ran.set(key, runOnce(src, opts));
+  return ran.get(key);
+};
+const runOnce = async (src, opts) => {
   const byTf = { '240': buildSeries(src, opts), ...(opts.byTf ?? {}) };
   const p = new PineTS(makeProvider(byTf, opts), opts.chart ?? CHART, opts.tf ?? '240', src.length);
   if (opts.alertMode) p.setAlertMode(opts.alertMode);
@@ -266,7 +276,7 @@ export const readTable = (ctx) => {
 
 // ------------------------------------------------------------- reporting ----
 export const results = { pass: 0, fail: 0, failures: [], known: [] };
-let n = +(process.env.CHECK_OFFSET ?? 0); // run.mjs numbers the checks across its per-section processes
+let n = 0; // within this process; run.mjs renumbers across sections
 export const check = (ok, msg) => {
   n += 1;
   if (ok) results.pass += 1;
