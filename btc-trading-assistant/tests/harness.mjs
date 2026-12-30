@@ -14,6 +14,7 @@ import { PineTS, BaseProvider } from 'pinets';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { instrument } from './build-instrumented.mjs';
+import { DATA_URL, SHA_URL, sha256, decode as decodeRows } from './fixtures/synthetic.mjs';
 
 export const SRC_URL = new URL('../main.pine', import.meta.url);
 // RAW is the SHIPPED file, byte for byte. Every assertion about what the
@@ -109,9 +110,26 @@ export const asMode = (src, m) =>
   m === 'Decision' ? src : rewrite(src, /input\.string\("Decision", "Detail level"/, `input.string("${m}", "Detail level"`, `mode ${m}`);
 
 // ------------------------------------------------------------ market data ---
-const all = JSON.parse(readFileSync(new URL('./data/btc-4h.json', import.meta.url), 'utf8'));
+// The default dataset is the committed synthetic one (tests/fixtures/), and it
+// is verified against its checksum before a single bar is read: a truncated or
+// edited file must stop the run, not quietly change what every test measures.
+// BTC_DATA points the suite at another file instead — locally fetched exchange
+// data, which is never committed and so has no checksum to check.
+function loadRows() {
+  if (process.env.BTC_DATA) return JSON.parse(readFileSync(process.env.BTC_DATA, 'utf8'));
+  const buf = readFileSync(DATA_URL);
+  const want = readFileSync(SHA_URL, 'utf8').split(/\s+/)[0];
+  const got = sha256(buf);
+  if (got !== want) {
+    throw new Error(`tests/fixtures/btc-4h.synthetic.json is corrupt: sha256 ${got}, expected ${want}. ` +
+      'Restore it with `git checkout -- tests/fixtures`, or rebuild it with `npm run fixture`.');
+  }
+  return decodeRows(JSON.parse(buf));
+}
+// Every bar of the dataset; `rows` is the window the suite runs on by default.
+export const allRows = loadRows();
 export const N_DEFAULT = +(process.env.BARS ?? 1500);
-export const rows = all.slice(-N_DEFAULT).filter((r) => r.spotClose != null);
+export const rows = allRows.slice(-N_DEFAULT).filter((r) => r.spotClose != null);
 
 const H4 = 4 * 3600_000;
 const bar = (t, o, h, l, c, v) => ({

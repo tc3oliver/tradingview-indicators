@@ -1,0 +1,2 @@
+tests/fixtures/btc-4h.synthetic.json -text
+tests/fixtures/btc-4h.synthetic.sha256 -text
