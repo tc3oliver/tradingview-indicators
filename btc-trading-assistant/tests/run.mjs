@@ -11,7 +11,7 @@ import {
   plannerChecks, alertChecks, drawingChecks, uxChecks, geometryChecks,
   scaleAlignmentChecks,
 } from './main.test.mjs';
-import { planChecks } from './plan.test.mjs';
+import { planChecks, planAlertChecks, planLoadChecks } from './plan.test.mjs';
 import { GROUPS } from './context.test.mjs';
 
 // In run order.
@@ -20,7 +20,8 @@ const SECTIONS = {
   timeframeChecks, independenceChecks, dataHonestyChecks, semanticChecks, panelChecks,
   paletteChecks, instrumentChecks, plannerChecks, alertChecks, drawingChecks, uxChecks,
   geometryChecks, scaleAlignmentChecks, planChecks,
-  // context1 ... context13, numbered as in their headings.
+  planAlertChecks, planLoadChecks,
+  // context1, context2, ... numbered as in their headings.
   ...Object.fromEntries(GROUPS.map((g, k) => [`context${k + 1}`, g])),
 };
 
@@ -71,6 +72,8 @@ async function runSection(name) {
 }
 
 const names = Object.keys(SECTIONS);
+// By far the longest section goes first, so the run does not end waiting for it alone.
+const order = names.map((_, k) => k).sort((a, b) => (names[b] === 'planChecks') - (names[a] === 'planChecks'));
 const atOnce = Number(process.env.SECTIONS_AT_ONCE ?? Math.min(4, availableParallelism()));
 if (!(atOnce >= 1)) throw new Error(`SECTIONS_AT_ONCE must be 1 or more, got ${process.env.SECTIONS_AT_ONCE}`);
 const done = [];
@@ -86,7 +89,7 @@ const flush = () => {
 };
 await Promise.all(Array.from({ length: atOnce }, async () => {
   while (next < names.length) {
-    const k = next++;
+    const k = order[next++];
     done[k] = await runSection(names[k]);
     flush();
   }

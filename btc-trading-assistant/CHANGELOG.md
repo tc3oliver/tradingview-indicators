@@ -32,6 +32,7 @@ instead of printing a normal-looking one.
   participation, spot RVOL and the OI changes used to accept a feed one bar
   behind, pairing prices or positions from different times. They now read
   `TIME MISMATCH`, and a new Detailed row `Same 4H bar` states it.
+  Debug prints the feed and adapter status codes on one row to make room for it.
 - **No z-score or percentile without variation.** With a standard deviation of
   zero the z-score read 0 and the percentile 100. Both are now absent and the
   row reads `NO VARIATION`.
@@ -63,7 +64,21 @@ instead of printing a normal-looking one.
   with every feed `FRESH`. The ATR, the trend distance and realised volatility
   are now withheld until enough priced, consecutive bars follow. The daily mean
   and 12-week momentum are withheld the same way for a daily close of zero.
-- **The header reads `DATA DELAYED` when the daily value is `1D OLD`**, and the
+- **The first reading after a gap continues from the state before it.** It used
+  to be judged from normal, so a reading between the exit and the entry threshold
+  was taken for normal: one missing 4H bar sent `near 200d` and then `above 200d`
+  for a trend that never left its side, and open interest, funding, ETF flow and
+  liquidations did the same. No threshold changed.
+- **A liquidation spike is announced once.** A bar well below average could hold
+  the spike open, and the next ordinary reading was announced as another.
+- **The daily bar says which day it is.** One day late still counts as `FRESH`,
+  and nothing on the panel showed it. The `Daily 200MA` row now names the day and
+  says `on time` or how late, and the header adds `daily bar 1 day late`. Two days
+  late reads `OLD`, which used to be worded `1D OLD`.
+- **One context alert per bar.** Several events on one bar are joined into one
+  message with ` + `, feed failures first, like the plan alerts. A single event
+  reads as before. RECENT EVENTS still has one line for each.
+- **The header reads `DATA DELAYED` when the daily value is `OLD`**, and the
   OI rows no longer print a rank and σ left over from the last good bar when the
   reference feed is stale.
 - **Context alerts are sent at the close of the chart bar, as before.** On a 4H
@@ -79,7 +94,92 @@ instead of printing a normal-looking one.
   value changed; it cannot say the value is the latest.
 - None of this has been run on TradingView. The offline runtime does no type
   checking and differs from TradingView in how it serves a bar that one feed
-  lacks; `TRADINGVIEW-VALIDATION.md` items 51–67 list what to check live.
+  lacks; `TRADINGVIEW-VALIDATION.md` items 68–86 list what to check live.
+
+### Trade and alert correctness
+
+An open position is described by what was filled, the money figures are computed
+from prices and quantities that can be ordered, and an alert means that something
+just happened.
+
+**Changed — you will need to act on these**
+
+- **`Position opened` now needs `Actual quantity` as well as `Actual fill
+  price`.** Until both are set the panel asks for them and computes nothing. The
+  planned size is no longer used for an open position: it moved whenever equity,
+  Risk (%), Max exposure or the ATR stop changed, so a position could "resize"
+  without a trade.
+- **Recreate any plan alert you have running.** Alert behaviour and message
+  format changed (below), and TradingView runs an alert on the settings it was
+  created with.
+- **`Include costs in position sizing` now changes the size only.** Switched
+  off, net P&L, break-even and the loss at the stop used to drop the costs too —
+  "net" P&L was the gross figure. The two rates are now charged in every money
+  figure whatever the switch says, and stay editable when it is off.
+
+**Fixed — position**
+
+- In ACTIVE, quantity is the typed fill and 1R is `|fill − initial stop|`, fixed.
+  The ATR stop no longer moves an open position's stop or its R; it is a planning
+  aid and is ignored once the position is open.
+- New `Current stop price`. Moving it changes `AT STOP NOW` — the estimated
+  result if the stop fills, which is positive for a stop trailed past break-even —
+  and never changes R. `INITIAL RISK`, `AT STOP NOW`, `LIVE` and `NET P&L` are
+  four separate rows.
+- `TO STOP` is signed. A position 0.5R through its stop read `0.5R`, exactly as
+  one 0.5R away from it did; it now reads `THROUGH by 0.5R`.
+- Entry, stop and target are snapped to the tick before anything is computed, so
+  size, risk, drawing, alert and panel use one set of prices. The stop rounds
+  away from entry. The average fill is never rounded.
+- The planned quantity is rounded down to the exchange's order step and the loss,
+  notional and cost are recomputed from it. Below one step the panel says the
+  order cannot be placed and shows no position. With no step reported it says
+  `STEP UNKNOWN`; `Quantity step` lets you supply one.
+- A custom target on the wrong side of entry says so instead of going blank.
+- Entry and target always round half a tick up. On a 0.1 tick, 59999.95 became
+  59999.9 because the division lands just under the half. The stop still rounds
+  away from entry.
+- An ATR stop or an R ladder that would land at or below zero is withheld.
+- `MAX LOSS` is now `LOSS AT STOP`, marked as an estimate, with the caveat that a
+  gap or slippage loses more. Cost and P&L rows are marked `excl. funding`.
+
+**Fixed — alerts**
+
+- Historical bars no longer consume an alert. The once-per-level guard used to
+  latch on every bar, so a level touched anywhere in the loaded history never
+  alerted in realtime.
+- A bar that gaps over the stop or target now alerts. The old test required the
+  level to lie inside the bar's range.
+- A market-following entry and an ATR stop no longer alert. The first is inside
+  its own bar by definition and the second re-armed every bar.
+- Everything crossed in one evaluation is one message, stop first; a stop and a
+  target together are marked as order unknown. That is one message per bar at most
+  at `Bar close`; at `Intrabar` each update is an evaluation, so a bar can send
+  more than one. Messages carry entry, stop and quantity.
+- Price already through a level when the script loads is reported on the panel
+  and is not sent as a new event. It is re-armed when a realtime bar closes back
+  on the untouched side, so a stop that is recovered and then broken again does
+  alert. Stop, target and 1R / 2R / 3R all behave this way.
+- The bar that was forming when the script loaded is judged only on what trades
+  after the load. Loading, or changing any setting, used to report a wick from
+  earlier in that bar as a new crossing. Bars that open later are still judged on
+  their whole range, gaps included.
+
+**Added**
+
+- `Alert timing`: `Bar close (confirmed)`, the default, or `Intrabar (as price
+  trades)`. The once-per-level latches are `varip` so a realtime rollback cannot
+  re-arm them between ticks.
+- `Show margin and estimated liquidation`, off by default: margin at a given
+  leverage and an estimated isolated-margin liquidation price, with a warning
+  when the stop is at or beyond it. Formula and limits are in the README.
+
+**Not added, deliberately**
+
+- No funding input: it needs a holding period and a rate nobody knows in advance.
+- No separate slippage input: it is already part of the two per-side cost rates.
+- No automatic trailing stop: a stop that moves by itself is what made the ATR
+  stop wrong for an open position. `Current stop price` is typed.
 
 ## 1.2.5
 
