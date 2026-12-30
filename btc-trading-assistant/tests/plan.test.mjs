@@ -153,14 +153,14 @@ export async function planChecks() {
   {
     const TBL = +RAW.match(/^TBL_ROWS = (\d+)$/m)[1], DEBUG_BEFORE = 81;
     // THE BUSIEST BAR, BY INDEX. Found by scanning the anomaly count over all
-    // 1,500 bars of the dataset: bar 414 has the most (6), with a "what changed"
+    // 1,500 bars of the dataset: bar 415 has the most (6), with a "what changed"
     // block and 5 events. It is named rather than searched for on every run
     // because the search is a full-length run that costs gigabytes in a runtime
     // that never gives memory back, and the dataset cannot drift under the index:
     // the harness refuses to load it if its checksum changes. The anomaly count is
     // asserted below, so a regenerated dataset fails here and asks for a new scan.
     // With the four adapters wired in, that bar carries 10.
-    const BUSY = 414, BUSY_ANOM = 10;
+    const BUSY = 415, BUSY_ANOM = 10;
     const data = rows.slice(0, BUSY + 1), px = data.at(-1).close;
     const adapters = (src) => {
       let w = extMaster(bool(src, '  Long and short liquidations share one source and unit', true));

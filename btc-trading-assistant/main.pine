@@ -42,9 +42,10 @@ indicator("BTC Trading Assistant", overlay = true, max_bars_back = 2500,
 // volatility percentile — are evaluated INSIDE that 4H context by the real
 // built-ins, so a 5m chart and a 4H chart print the same numbers instead of the
 // same code applied to the wrong bar size. Everything else steps once per 4H bar
-// through explicit buffers. Below 4H the context is the last COMPLETED 4H bar,
-// held fixed for the whole period, so it cannot repaint. The trade plan is
-// independent of all of this and works on any timeframe.
+// through explicit buffers. On EVERY chart, 4H included, the context is the last
+// COMPLETED 4H bar, held fixed for the whole period, so it cannot repaint and a
+// 5m chart and a 4H chart show the same reading at the same moment. The trade
+// plan is independent of all of this and works on any timeframe.
 //
 // ONE PRICE SOURCE FOR CONTEXT. Every context reading comes from the reference
 // symbol, never from the chart. The chart's own `close` is read in exactly two
@@ -68,11 +69,10 @@ indicator("BTC Trading Assistant", overlay = true, max_bars_back = 2500,
 // ============================================================================
 
 // --------------------------------------------------------- 0. timeframe -----
-// The context is 4H. A chart at or below 4H can carry it: at 4H the requested
-// bar IS the chart bar, and below 4H the last completed 4H bar is held for the
-// period. ABOVE 4H it cannot — requesting "240" from a daily chart would reach
-// inside an unfinished day — so the script stops rather than print something
-// plausible and wrong.
+// The context is 4H. A chart at or below 4H can carry it: the last completed 4H
+// bar is held for the whole 4H period. ABOVE 4H it cannot — requesting "240"
+// from a daily chart would reach inside an unfinished day — so the script stops
+// rather than print something plausible and wrong.
 CTX_TF   = "240"
 CTX_MS   = 14400000
 chartSec = timeframe.in_seconds(timeframe.period)
@@ -80,25 +80,21 @@ tfOK     = chartSec <= 14400
 if not tfOK
     runtime.error("BTC Trading Assistant runs on a 4-hour chart or lower — 5m, 15m, 1H and 4H are the intended ones. Market context is BTC 4H data requested from the reference symbol, and above 4H that request cannot be made without reading inside an unfinished bar.")
 
-// Below 4H, request.security WITHOUT lookahead returns the last 4H bar that has
-// CLOSED at or before the current chart bar — confirmed data, no future leak. At
-// exactly 4H the requested bar is the chart bar, so every reading is identical
-// to computing the context natively, which is what makes the bar-by-bar
-// differential against the previous 4H-only build a real test rather than a
-// comparison of two different things.
+// ONE PATH FOR EVERY CHART. Each 4H request asks for the PREVIOUS bar with
+// lookahead on — the documented non-repainting idiom — so what comes back is the
+// last 4H bar that has CLOSED, on a 5m chart and on a 4H chart alike. A 4H chart
+// used to read the bar it was still inside, which moved all through the bar and
+// disagreed with every lower timeframe looking at the same moment.
 //
-// It is worth saying why there is NO history offset inside the request, because
-// the obvious `close[isLTF ? 1 : 0]` idiom is a trap here. A request.security
-// expression is evaluated in the REQUESTED context, so anything it references
-// that derives from `timeframe.period` — as an offset like that must — resolves
-// against "240" rather than against the chart, silently collapsing to zero on
-// every chart it was supposed to shift. Lookahead stays off instead, and the
-// completed-bar guarantee comes from the exchange's own bar boundaries.
-isLTF = chartSec < 14400
+// The `[1]` sits inside the request and is a constant. It must never be derived
+// from `timeframe.period`: a request.security expression is evaluated in the
+// REQUESTED context, so such an offset resolves against "240" rather than against
+// the chart and silently collapses to zero.
 
-// 24H = six 4H bars. Named so the assumption is visible at every use site rather
-// than appearing as a bare 6.
+// 24H = six 4H bars. Used for buffer capacities and loop bounds only — every
+// window that claims a duration checks it against bar timestamps (section 3).
 BARS_PER_DAY = 6
+DAY_MS       = 86400000
 
 // -------------------------------------------- 1. research-defined constants --
 // FROZEN, AND DELIBERATELY NOT INPUTS.
@@ -292,8 +288,44 @@ modeDebug    = dispMode == "Debug"
 // Every ta.* call in this file runs UNCONDITIONALLY and is masked afterwards.
 // Calling a stateful builtin inside a ternary branch leaves its internal window
 // with holes on the bars the branch was not taken, which silently corrupts every
-// later value. That is also why the NOW/PREV request pair below is selected in
-// chart scope rather than branched inside a request: both requests always run.
+// later value.
+//
+// EVERY WINDOW IS A LENGTH OF TIME, CHECKED AGAINST BAR TIMESTAMPS. "24 hours"
+// used to mean "six bars back" and "30 days" used to mean "180 samples". Those
+// are the same thing only while no bar is missing; when one is, the window
+// quietly reaches further back than its name says. So a lookback finds its bar
+// by timestamp, a normalisation window admits only samples inside its duration,
+// and a built-in that can only count bars is released only while the bars it
+// covers are consecutive. A window that cannot be filled reads INSUFFICIENT
+// SAMPLE; it is never stretched.
+//
+//   window              duration        minimum                      where
+//   PRICE 24H           24 h            both endpoint bars           ctxPx24
+//   OI 4H / OI 24H      4 h / 24 h      both endpoints, same-bar OI  section 7
+//   SLOT RVOL           28 days         RVOL_MIN_DAYS same-slot bars slotRvolV
+//   ATR(14)             14 bars = 56 h  14 consecutive bars          ATR_BARS
+//   REALISED VOL        30 returns = 5d 31 consecutive bars          RV_BARS
+//   VOL PERCENTILE      2190 bars = 365d  all of them, consecutive   VOL_WIN
+//   PERCENTILE / Z      30 days         MIN_SAMP samples, sd > 0     validNorm
+//   DAILY 200MA         200 days        200 consecutive daily bars   ctxDailyMa
+//   MOMENTUM 12W        84 days         85 consecutive daily bars    ctxDailyMom
+//   ETF 5 CAL-DAY       5 days          all five daily samples       section 7
+//   ETF 30-BAR SUM      5 days          none (no bar = no flow)      section 7
+//   ETF LAST 5 OBS      <= 15 days      5 observations               sumLastValid
+
+// The slot comparison is a mean of same-time-of-day volumes over 28 days. It
+// used to be released on 5 of them. Three weeks of the four is the floor now:
+// every weekday is then represented at least three times, so one unusual day
+// cannot be the whole baseline for its weekday, and the mean of a quantity as
+// dispersed as 4H volume (coefficient of variation near 1) carries a standard
+// error near 1/sqrt(21) = 22% instead of 45%.
+RVOL_MIN_DAYS = 21
+// Bars each built-in window needs. Named so the gate and the window cannot drift.
+ATR_BARS   = 14
+RV_BARS    = 30
+// Daily windows. Constants so the offline suite can shorten them; not settings.
+D_MA_LEN   = 200
+D_MOM_DAYS = 84
 
 // Sample statistics over a 4H window, computed here rather than left to
 // ta.sma()/ta.stdev(). The Pine documentation says "some built-in functions,
@@ -314,7 +346,18 @@ modeDebug    = dispMode == "Debug"
 // Welford's method: numerically stable in a single pass, so no catastrophic
 // cancellation on series whose values are small relative to their mean.
 //
-// Returns [z, percentile, n]. na until minN valid samples exist in the window.
+// THE WINDOW IS `len` CONTEXT BARS OF TIME, not `len` samples: a sample is
+// admitted only if its context bar opened less than len * 4H before the newest
+// one, read from the timestamp buffer that is appended alongside every value
+// buffer. With no bar missing that is exactly the last `len` samples.
+//
+// Returns [z, percentile, n]. BOTH are na until minN valid samples exist in the
+// window, and BOTH are na when those samples do not vary: with a standard
+// deviation of zero the z-score is 0/0, and the rank of a value among copies of
+// itself is not a rarity. An earlier build returned z = 0 and a percentile of
+// 100 for that case — "perfectly normal" and "the most extreme on record" for
+// the same reading. n tells the two causes apart: n < minN is too few samples,
+// n >= minN with na is no variation.
 // Holds no state and calls no ta.* function, so it is safe to call conditionally
 // — which is NOT true of almost anything else in this file.
 //
@@ -330,14 +373,16 @@ bufAt(a, i) =>
         v := array.get(a, n - 1 - i)
     v
 
-validNorm(cur, a, len, minN) =>
+validNorm(cur, a, aT, len, minN) =>
     float m  = 0.0
     float m2 = 0.0
     int   n  = 0
     int   le = 0
+    tNow = bufAt(aT, 0)
     for i = 0 to len - 1
         v = bufAt(a, i)
-        if not na(v)
+        age = tNow - bufAt(aT, i)
+        if not na(v) and not na(age) and age < len * CTX_MS
             n += 1
             d = v - m
             m += d / n
@@ -351,9 +396,20 @@ validNorm(cur, a, len, minN) =>
     float p = na
     if n >= minN and not na(cur) and n > 1
         sd = math.sqrt(m2 / n)
-        z := sd > 0 ? (cur - m) / sd : 0.0
-        p := 100.0 * le / (n - 1)
+        if sd > 0
+            z := (cur - m) / sd
+            p := 100.0 * le / (n - 1)
     [z, p, n]
+
+// The sample whose context bar opened at exactly `t`, searching the newest
+// `maxBack` samples. na when that bar was never appended — which is the point:
+// "the bar 24 hours ago" is a timestamp, not a count of appends.
+bufAtTime(a, aT, t, maxBack) =>
+    float v = na
+    for i = 0 to maxBack - 1
+        if bufAt(aT, i) == t
+            v := bufAt(a, i)
+    v
 
 // Append one 4H sample, oldest dropped. `while` rather than a bare array.shift():
 // shift RETURNS the removed element, and a branch ending on it takes that
@@ -367,14 +423,17 @@ bufPush(a, v, cap) =>
         array.shift(a)
 
 // Sum of the last k VALID observations in the buffer, looking back at most
-// maxBack samples. na until k of them exist. Used for the ETF total, where "the
-// last five observations" and "the last five calendar days" are different things.
-sumLastValid(a, k, maxBack) =>
+// maxBack context bars OF TIME. na until k of them exist. Used for the ETF total,
+// where "the last five observations" and "the last five calendar days" are
+// different things.
+sumLastValid(a, aT, k, maxBack) =>
     float s = 0.0
     int got = 0
+    tNow = bufAt(aT, 0)
     for i = 0 to maxBack - 1
         v = bufAt(a, i)
-        if got < k and not na(v)
+        age = tNow - bufAt(aT, i)
+        if got < k and not na(v) and not na(age) and age < maxBack * CTX_MS
             s += v
             got += 1
     got >= k ? s : na
@@ -385,33 +444,118 @@ sumLastValid(a, k, maxBack) =>
 // site and runs unconditionally, so no internal window can develop the holes
 // that a call inside a ternary branch would leave.
 
+// The requested bar's own open time. Requested as ctxT()[1], never as
+// int(time[1]): on TradingView the two are the same number, but the offline
+// runtime resolves a bare time[1] inside a request against the containing bar
+// and returns the wrong one, which would hollow out every timestamp check below.
+ctxT() =>
+    int(time)
+
+// How many consecutive regular 4H steps end at this bar. A window that can only
+// count bars covers the time its name claims only while this is at least the
+// number of steps the window spans. A missing bar, a repeated one, or the start
+// of the loaded history all reset it to zero.
+//
+// So does a bar that has no price. A close, high or low of zero or below is a bad
+// print, not a market: the step into it and the step out of it are both
+// unusable, because a range or a return measured against it is not one.
+ctxRun() =>
+    var int r = 0
+    priced  = close > 0 and high > 0 and low > 0
+    pricedP = close[1] > 0 and high[1] > 0 and low[1] > 0
+    r := not na(time[1]) and time - time[1] == CTX_MS and priced and pricedP ? r + 1 : 0
+    r
+
+// Wilder's ATR, the arithmetic of ta.atr(), over an unbroken run of priced bars.
+// ta.atr() never forgets: one true range measured against a bad print or across a
+// gap stays in its average for good, shrinking by a fourteenth a bar, and a close
+// of zero left the ATR twenty times too large with every feed reading FRESH. This
+// one starts again whenever the run breaks (see ctxRun), from the simple mean of
+// the next `len` true ranges, exactly as ta.atr() starts at the head of a chart.
+// The first bar of a run has no usable previous close, so its range is high - low.
+ctxAtr(len) =>
+    var float a = na
+    var float sum = 0.0
+    var int n = 0
+    pc = close[1]
+    joined = ctxRun() > 0
+    if not joined
+        a := na
+        sum := 0.0
+        n := 0
+    if close > 0 and high > 0 and low > 0
+        tr = joined ? math.max(high - low, math.abs(high - pc), math.abs(low - pc)) : high - low
+        n += 1
+        if n <= len
+            sum += tr
+            if n == len
+                a := sum / len
+        else
+            a := (a * (len - 1) + tr) / len
+    a
+
 // Volume against the SAME time-of-day slot on previous days, read from the
 // context's own `volume`. A flat average would call every Asian-hours bar quiet
 // forever. Written against the context series directly rather than taking a
 // series parameter, because history indexing on a series parameter does not
 // survive being passed into a user function.
+//
+// A slot is identified by its TIMESTAMP — a whole number of days before this
+// bar — not by `volume[k * 6]`, which lands on a different time of day for every
+// day beyond a missing bar. Each day inside the window is taken at most once
+// (`age > lastAge`), so a repeated bar cannot be counted twice. A zero-volume
+// bar is not an observation on either side of the ratio. The loop runs one day of
+// bars past the window so repeated bars cannot push the oldest day out of reach;
+// the age test, not the loop bound, is what ends the window.
 slotRvolV(days) =>
     float acc = 0.0
     int cnt = 0
-    for k = 1 to days
-        v = volume[k * BARS_PER_DAY]
-        if not na(v) and v > 0
-            acc += v
-            cnt += 1
-    cnt >= 5 and acc > 0 ? volume / (acc / cnt) : na
+    int lastAge = 0
+    for i = 1 to (days + 1) * BARS_PER_DAY
+        age = time - time[i]
+        if not na(age) and age > lastAge and age <= days * DAY_MS and age % DAY_MS == 0
+            lastAge := age
+            v = volume[i]
+            if not na(v) and v > 0
+                acc += v
+                cnt += 1
+    cnt >= RVOL_MIN_DAYS and acc > 0 and volume > 0 ? volume / (acc / cnt) : na
 
 // Realised volatility of the context's own closes, annualised from 4H bars. Two
 // call sites (the value itself and the percentile of it); both run
-// unconditionally, so each ta.stdev instance sees an unbroken window.
+// unconditionally, so each ta.stdev instance sees an unbroken window. Released
+// in chart scope only while ctxRun() covers the window, so neither the zero the
+// first loaded bar contributes nor a return measured across a gap ever reaches
+// a reading.
 ctxRvol30() =>
     lr = not na(close[1]) and close > 0 and close[1] > 0 ? math.log(close / close[1]) : 0.0
-    ta.stdev(lr, 30) * math.sqrt(365.0 * BARS_PER_DAY)
+    ta.stdev(lr, RV_BARS) * math.sqrt(365.0 * BARS_PER_DAY)
 
 ctxVolPct(len) =>
     ta.percentrank(ctxRvol30(), len)
 
+// Change against the bar that opened exactly 24 hours earlier. That bar is six
+// back only while none is missing, so it is found by timestamp; if it does not
+// exist the change does not either.
 ctxPx24() =>
-    not na(close[BARS_PER_DAY]) and close[BARS_PER_DAY] > 0 ? close / close[BARS_PER_DAY] - 1 : na
+    float past = na
+    for i = 1 to BARS_PER_DAY * 2
+        if time - time[i] == DAY_MS
+            past := close[i]
+    not na(past) and past > 0 ? close / past - 1 : na
+
+// Daily measurements, evaluated in the daily context. Each is released only when
+// the bars it spans are consecutive days, so "200 days" and "12 weeks" are
+// durations rather than bar counts. A close of zero or below anywhere in the
+// span is not a price, so there is no mean over it and no change against it.
+ctxDailyMa() =>
+    s = ta.sma(close, D_MA_LEN)
+    lo = ta.lowest(close, D_MA_LEN)
+    time - time[D_MA_LEN - 1] == (D_MA_LEN - 1) * DAY_MS and lo > 0 ? s : na
+
+ctxDailyMom() =>
+    past = close[D_MOM_DAYS]
+    time - time[D_MOM_DAYS] == D_MOM_DAYS * DAY_MS and past > 0 and close > 0 ? close / past - 1 : na
 
 // How far from the middle, regardless of side. Used only to RANK anomalies.
 extOf(p) =>
@@ -444,35 +588,23 @@ rAbs(x) => na(x) ? "n/a" : str.tostring(x, "#.##") + "R"
 // ------------------------------------------------------ 4. data requests ----
 // Everything that needs deep 4H HISTORY of a single symbol is computed INSIDE
 // that symbol's 4H context and returned as a finished number. That is why this
-// indicator can run on a 5m chart: ta.atr(14), ta.stdev(..., 30) and
+// indicator can run on a 5m chart: the 14-bar ATR, ta.stdev(..., 30) and
 // ta.percentrank(..., 2190) step once per 4H bar because they are evaluated on
 // 4H bars, not because anything here re-implements them.
 //
-// `int(time)` rides along in every tuple. request.security carries the last
-// available value forward when a symbol has no bar at the current chart bar, so
-// comparing the returned bar time with the expected one is the only honest way
-// to tell "up to date" from "silently repeating a stale reading". The int() is a
-// no-op cast on TradingView — `time` is already series int — and is there
-// because PineTS drops a bare `time` inside a captured tuple, which would make
-// every freshness check read UNAVAILABLE offline and quietly hollow out the test
-// suite.
+// EVERY REQUEST RETURNS THE PREVIOUS BAR, WITH LOOKAHEAD ON. `[1]` and
+// lookahead_on are interdependent and together are the documented
+// non-repainting idiom: the last COMPLETED bar of the requested timeframe, fixed
+// for the whole period, unable to reach into the bar the chart is inside. There
+// is no second, "live" request any more. That one read the unfinished 4H bar on
+// a 4H chart, so the 4H chart disagreed with every lower timeframe at the same
+// moment and its readings moved until the bar closed.
 //
-// EVERY GROUP IS REQUESTED TWICE, and the pair is what makes one file correct on
-// two kinds of chart:
-//
-//   NOW    plain, no lookahead. At 4H the requested bar IS the chart bar, so
-//          this is the live reading and is bit-identical to computing the
-//          context natively — which is what the migration differential checks.
-//   PREV   `[1]` with lookahead_on. The documented non-repainting idiom: the
-//          last COMPLETED 4H bar, fixed for the whole 4H period, and it cannot
-//          reach into the bar the chart is currently inside.
-//
-// The selection happens HERE, in chart scope, where `isLTF` means what it says.
-// It deliberately does not happen inside the request: a request.security
-// expression is evaluated in the REQUESTED context, so an offset derived from
-// `timeframe.period` resolves against "240" and silently collapses to zero on
-// exactly the charts it exists to shift. Both requests always execute, so
-// neither ta.* window can develop holes.
+// The bar's own open time rides along in every group. request.security carries
+// the last available value forward when a symbol has no bar, so comparing the
+// returned bar time with the expected one is the only honest way to tell "up to
+// date" from "silently repeating a stale reading" — and comparing two feeds' bar
+// times is the only way to know that a ratio of them describes one moment.
 //
 // Groups are at most three values wide because the offline runtime mishandles
 // longer tuples; several narrow requests to one symbol and timeframe cost the
@@ -493,94 +625,82 @@ rAbs(x) => na(x) ? "n/a" : str.tostring(x, "#.##") + "R"
 // and is carried as a manual check, not claimed as a verified one.
 CTX_BARS   = 2500
 DAILY_BARS = 400
-[rCn, rVn, rTn] = request.security(refSym, CTX_TF,
-     [close, volume, int(time)], ignore_invalid_symbol = true, calc_bars_count = CTX_BARS)
-[rCp, rVp, rTp] = request.security(refSym, CTX_TF,
-     [close[1], volume[1], int(time[1])], lookahead = barmerge.lookahead_on, ignore_invalid_symbol = true, calc_bars_count = CTX_BARS)
-rC = isLTF ? rCp : rCn
-rV = isLTF ? rVp : rVn
-rT = isLTF ? rTp : rTn
+VOL_WIN    = VOL_PCT_WIN > 2400 ? 2400 : VOL_PCT_WIN
 
-[atrN, rvolN, vpN] = request.security(refSym, CTX_TF,
-     [ta.atr(14), ctxRvol30(), ctxVolPct(VOL_PCT_WIN > 2400 ? 2400 : VOL_PCT_WIN)], ignore_invalid_symbol = true, calc_bars_count = CTX_BARS)
-[atrP, rvolP, vpP] = request.security(refSym, CTX_TF,
-     [ta.atr(14)[1], ctxRvol30()[1], ctxVolPct(VOL_PCT_WIN > 2400 ? 2400 : VOL_PCT_WIN)[1]], lookahead = barmerge.lookahead_on, ignore_invalid_symbol = true, calc_bars_count = CTX_BARS)
-atr14     = isLTF ? atrP : atrN
-rvol30    = isLTF ? rvolP : rvolN
-volPctRaw = isLTF ? vpP : vpN
+[rC, rvolPerpRaw, rT] = request.security(refSym, CTX_TF,
+     [close[1], slotRvolV(RVOL_DAYS)[1], ctxT()[1]], lookahead = barmerge.lookahead_on, ignore_invalid_symbol = true, calc_bars_count = CTX_BARS)
 
-[px24Now, rvPpNow] = request.security(refSym, CTX_TF,
-     [ctxPx24(), slotRvolV(RVOL_DAYS)], ignore_invalid_symbol = true, calc_bars_count = CTX_BARS)
-[px24Prev, rvPpPrev] = request.security(refSym, CTX_TF,
-     [ctxPx24()[1], slotRvolV(RVOL_DAYS)[1]], lookahead = barmerge.lookahead_on, ignore_invalid_symbol = true, calc_bars_count = CTX_BARS)
-px24Raw     = isLTF ? px24Prev : px24Now
-rvolPerpRaw = isLTF ? rvPpPrev : rvPpNow
+[atrRaw, rvol30Raw, volPctRaw] = request.security(refSym, CTX_TF,
+     [ctxAtr(ATR_BARS)[1], ctxRvol30()[1], ctxVolPct(VOL_WIN)[1]], lookahead = barmerge.lookahead_on, ignore_invalid_symbol = true, calc_bars_count = CTX_BARS)
 
-[spotCn, spotVn, spotTn] = request.security(spotSym, CTX_TF,
-     [close, volume, int(time)], ignore_invalid_symbol = true, calc_bars_count = CTX_BARS)
-[spotCp, spotVp, spotTp] = request.security(spotSym, CTX_TF,
-     [close[1], volume[1], int(time[1])], lookahead = barmerge.lookahead_on, ignore_invalid_symbol = true, calc_bars_count = CTX_BARS)
-spotC = isLTF ? spotCp : spotCn
-spotV = isLTF ? spotVp : spotVn
-spotT = isLTF ? spotTp : spotTn
+[px24Raw, ctxRunRaw] = request.security(refSym, CTX_TF,
+     [ctxPx24()[1], ctxRun()[1]], lookahead = barmerge.lookahead_on, ignore_invalid_symbol = true, calc_bars_count = CTX_BARS)
 
-rvSpNow  = request.security(spotSym, CTX_TF, slotRvolV(RVOL_DAYS), ignore_invalid_symbol = true, calc_bars_count = CTX_BARS)
-rvSpPrev = request.security(spotSym, CTX_TF, slotRvolV(RVOL_DAYS)[1], lookahead = barmerge.lookahead_on, ignore_invalid_symbol = true, calc_bars_count = CTX_BARS)
-rvolSpotRaw = isLTF ? rvSpPrev : rvSpNow
+// A bar-counting window is released only while the consecutive, priced 4H bars
+// behind it cover the whole of it (see ctxRun). A comparison with na is false, so
+// an absent run length withholds the reading as well. ctxAtr() already restarts
+// on the same condition; its gate here states the rule in one place.
+//   ATR(14)         14 bars            13 steps
+//   realised vol    30 returns         30 steps
+//   percentile      VOL_WIN + 1 values of the above, VOL_WIN + 30 steps
+atr14       = ctxRunRaw >= ATR_BARS - 1 ? atrRaw : na
+rvol30      = ctxRunRaw >= RV_BARS ? rvol30Raw : na
+volPctClean = ctxRunRaw >= VOL_WIN + RV_BARS ? volPctRaw : na
+
+[spotC, rvolSpotRaw, spotT] = request.security(spotSym, CTX_TF,
+     [close[1], slotRvolV(RVOL_DAYS)[1], ctxT()[1]], lookahead = barmerge.lookahead_on, ignore_invalid_symbol = true, calc_bars_count = CTX_BARS)
 
 // TradingView declines to specify the denomination of a non-aggregated OI symbol
 // — "may be presented in base currency, quote currency, or contracts, depending
 // on the exchange". So ask the feed. syminfo.* evaluates in the REQUESTED
 // context; "NONE" means the values are not currency amounts, which is what a
 // base-unit or contract feed looks like.
-[oiRawN, oiCur, oiTn] = request.security(oiSym, CTX_TF,
-     [close, syminfo.currency, int(time)], ignore_invalid_symbol = true, calc_bars_count = CTX_BARS)
-[oiRawP, oiTp] = request.security(oiSym, CTX_TF,
-     [close[1], int(time[1])], lookahead = barmerge.lookahead_on, ignore_invalid_symbol = true, calc_bars_count = CTX_BARS)
-oiRaw = isLTF ? oiRawP : oiRawN
-oiT   = isLTF ? oiTp : oiTn
+[oiRaw, oiCur, oiT] = request.security(oiSym, CTX_TF,
+     [close[1], syminfo.currency, ctxT()[1]], lookahead = barmerge.lookahead_on, ignore_invalid_symbol = true, calc_bars_count = CTX_BARS)
 
-// Documented non-repainting idiom: request the PREVIOUS completed daily value
-// with lookahead on. Fixed for the whole following day, can never change after
-// the fact. The [1] offset and lookahead_on are interdependent.
-[dSma200, dMom12w, dT] = request.security(refSym, "1D", [ta.sma(close, 200)[1], close[1] / close[85] - 1, int(time[1])],
+// The PREVIOUS completed daily value, by the same idiom. Fixed for the whole
+// following day, can never change after the fact.
+[dSma200, dMom12w, dT] = request.security(refSym, "1D", [ctxDailyMa()[1], ctxDailyMom()[1], ctxT()[1]],
      lookahead = barmerge.lookahead_on, ignore_invalid_symbol = true, calc_bars_count = DAILY_BARS)
 
 // ----------------------------------------------- 5. the 4H context clock ----
 // One 4H sample per completed 4H bar, on every chart timeframe. `rT` is the
 // reference symbol's own bar time, so this fires when the CONTEXT advances, not
-// when the chart does. On a 4H chart that is every bar and the buffers below
-// behave exactly like bar history; on a 5m chart it is every forty-eighth bar.
+// when the chart does: on the first chart bar of each 4H period, which on a 4H
+// chart is every bar and on a 5m chart is every forty-eighth.
 //
 // A reference feed that stops producing bars therefore FREEZES the context
 // instead of pushing a carried-forward repeat into every normalisation window.
 // Repeating a value re-weights it once per missing bar, which is the failure the
 // missing-value policy above exists to prevent, and DATA reports the staleness
 // either way.
-newCtx = na(rT) ? false : (na(rT[1]) or rT != rT[1])
-
-// The 4H bar the context SHOULD be reporting, so freshness is measured against
-// the context clock rather than the chart's. At 4H this is the chart bar's own
-// time and the comparison is identical to running natively.
-ctxTime = (time - time % CTX_MS) - (isLTF ? CTX_MS : 0)
-
-// HOW OLD THE READING IS, in milliseconds since the context bar closed. Below 4H
-// this is what stops a reader believing the 4H numbers refresh every 5m bar: the
-// panel prints "closed 1h 20m ago" and the number is literally true. At 4H the
-// context bar is the one still forming, so the age is negative and the panel
-// says "live bar" instead of inventing an elapsed time.
 //
-// Derived from ctxTime — the bar the context SHOULD be reporting — rather than
-// from the requested bar's own timestamp. Both are correct on TradingView, but
-// only this one is correct in the offline runtime, which resolves `time[1]`
-// inside a request against the chart rather than against the requested context
-// and hands back the CONTAINING bar's open. An age computed from that reads four
-// hours into the future and cannot be tested. Chart-scope arithmetic can.
-ctxAgeMs = time - (ctxTime + CTX_MS)
+// THE CLOCK ONLY MOVES FORWARD. A context bar is accepted when its time is later
+// than every one accepted before it, so a repeated timestamp or one that steps
+// backwards can never append a second sample for a bar already counted.
+var int ctxSeenT = na
+newCtx = not na(rT) and (na(ctxSeenT) or rT > ctxSeenT)
+if newCtx
+    ctxSeenT := rT
+
+// The 4H bar the context SHOULD be reporting: the one that closed where the
+// current 4H period opened. Freshness is measured against this, on the context
+// clock rather than the chart's.
+ctxTime = time - time % CTX_MS - CTX_MS
+
+// HOW OLD THE READING IS, in milliseconds between the close of the context bar
+// actually held and the open of this chart bar. This is what stops a reader
+// believing the 4H numbers refresh every 5m bar: the panel prints "closed 1h 20m
+// ago" and the number is literally true. It is measured from the bar that came
+// back, not from the one that was expected, so a feed running a bar behind says
+// so here as well as in DATA.
+ctxAgeMs = na(rT) ? na : time - (rT + CTX_MS)
 
 ctxAgeTxt(ms) =>
-    string s = "live bar"
-    if not na(ms) and ms >= 0
+    string s = "no closed 4H bar yet"
+    if not na(ms) and ms <= 0
+        s := "closed at this bar's open"
+    else if not na(ms)
         h = math.floor(ms / 3600000.0)
         m = math.floor((ms % 3600000.0) / 60000.0)
         s := "closed " + (h > 0 ? str.tostring(h, "#") + "h " : "") + str.tostring(m, "#") + "m ago"
@@ -591,9 +711,19 @@ ctxAgeTxt(ms) =>
 //   0 UNAVAILABLE   nothing there, or the adapter is switched off
 //   1 MISCONFIGURED enabled but still pointed at the chart's own close
 //   2 STALE         present but too old to describe the current context bar
-//   3 OLD           one period behind — normal for a daily feed, tolerable
-//   4 FRESH         current
+//   3 OLD           one period behind — usable, and always said to be old
+//   4 FRESH         the bar that was expected, by its own timestamp
 // Anything below 3 is treated as no data: no reading, no anomaly, no event.
+//
+// Those five say how old ONE feed is. Three further conditions are reported in
+// their own words and never as one of the five, and never as NORMAL:
+//   TIME MISMATCH        two feeds are each usable but their bars carry
+//                        different timestamps, so nothing may be computed ACROSS
+//                        them — premium, participation, OI against price.
+//   UNIT MISMATCH        the open-interest feed is USD-notional.
+//   INSUFFICIENT SAMPLE  the window cannot be filled: too few samples, a gap in
+//                        the bars, or an endpoint that does not exist.
+//   NO VARIATION         enough samples, all of them identical.
 //
 // The four input.source() adapters are a DIFFERENT KIND OF MEASUREMENT and get a
 // different vocabulary. They carry no upstream timestamp, so the only thing
@@ -616,14 +746,22 @@ barsBehind(feedT) =>
 daysBehind(feedT) =>
     na(feedT) ? na : math.floor((time - feedT) / 86400000.0)
 
+// HOW LATE THE DAILY BAR IS, in days behind yesterday's. One day late still counts
+// as FRESH, so the word alone would hide it: the DATA row names the day and the
+// header says it is late.
+dailyLate    = daysBehind(dT) - 1
+dailyLateTxt = na(dailyLate) or dailyLate <= 0 ? "" : str.tostring(dailyLate, "#") + (dailyLate == 1 ? " day late" : " days late")
+
+// A bar time AHEAD of the expected one cannot happen on TradingView. It is
+// treated as no data rather than as fresh, so nothing can pass by being early.
 statOf4H(present, behind) =>
-    not present or na(behind) ? 0 : behind <= 0 ? 4 : behind <= 1 ? 3 : 2
+    not present or na(behind) or behind < 0 ? 0 : behind == 0 ? 4 : behind == 1 ? 3 : 2
 
 statOfDaily(present, behind) =>
     not present or na(behind) ? 0 : behind <= 2 ? 4 : behind <= 3 ? 3 : 2
 
-refStat   = statOf4H(not na(rC) and rC > 0 and not na(rV), barsBehind(rT))
-spotStat  = statOf4H(not na(spotC) and spotC > 0 and not na(spotV), barsBehind(spotT))
+refStat   = statOf4H(not na(rC) and rC > 0, barsBehind(rT))
+spotStat  = statOf4H(not na(spotC) and spotC > 0, barsBehind(spotT))
 dailyStat = statOfDaily(not na(dSma200), daysBehind(dT))
 
 oiCurSaysNotional = not na(oiCur) and (oiCur == "USD" or oiCur == "USDT" or oiCur == "USDC")
@@ -633,11 +771,18 @@ oiLooksNotional = oiCurSaysNotional or (not na(oiRaw) and oiRaw > 5e6)
 oiPresent = not na(oiRaw) and oiRaw > 0 and not oiLooksNotional
 oiStat    = statOf4H(oiPresent, barsBehind(oiT))
 
+// SAME BAR OR NOTHING. A feed one bar behind is still usable on its own, so
+// "both feeds are OK" does not mean both describe the same four hours. Anything
+// computed across two feeds requires their bar times to be equal.
+spotSync = not na(rT) and not na(spotT) and spotT == rT
+oiSync   = not na(rT) and not na(oiT) and oiT == rT
+
 // A VALID OBSERVATION is stricter than "the feed is usable". It means this
 // context bar carries its own open-interest reading: present, positive,
-// base-unit, and timestamped to this 4H bar rather than a value request.security
-// carried forward. Only two valid observations may be subtracted from each other.
-oiObs = oiPresent and barsBehind(oiT) == 0
+// base-unit, and timestamped to the SAME 4H bar as the reference rather than a
+// value request.security carried forward. Only two valid observations may be
+// subtracted from each other.
+oiObs = oiPresent and oiSync
 
 refOK   = refStat >= 3
 spotOK  = spotStat >= 3
@@ -652,8 +797,11 @@ oiOK    = oiStat >= 3
 // reaches a context measurement: it is a wiring test, not a price. It stays on
 // CHART bars deliberately — the adapter plot is a chart-timeframe series, so
 // "has this ever differed from close recently" is a chart-timeframe question.
+//
+// Read as of the previous chart bar, like everything else: the bar still forming
+// must not be able to change what the panel says about a closed one.
 onChartClose(src) =>
-    h = ta.highest(math.abs(src - close), 50)
+    h = ta.highest(math.abs(src - close), 50)[1]
     // na for the first 50 bars: not enough history to tell a wired plot from the
     // chart's own close. Default to "not wired" — an adapter that has not yet
     // proved itself must not produce readings.
@@ -661,14 +809,19 @@ onChartClose(src) =>
 
 // Both counters below hold per-call-site state and are stepped on the CONTEXT
 // clock, so "unchanged for 6 bars" means 24 hours on a 5m chart just as it does
-// on a 4H one. Each is called exactly once and unconditionally; a skipped call
-// would desynchronise its counter forever.
-staleBars(src, step) =>
+// on a 4H one. They measure elapsed context TIME since the last change, in 4H
+// units, so a missing context bar still counts for the four hours it lasted.
+// Each is called exactly once and unconditionally; a skipped call would
+// desynchronise its counter forever.
+staleBars(src, step, t) =>
     var int n = 999
     var float lastV = na
+    var int changedT = na
     if step
         if not na(src) and not na(lastV)
-            n := src != lastV ? 0 : n + 1
+            if src != lastV
+                changedT := t
+            n := na(changedT) ? 999 : math.round((t - changedT) / 14400000.0)
         lastV := src
     n
 
@@ -676,10 +829,13 @@ staleBars(src, step) =>
 // shape is SUPPOSED to be na on the bars that carry no new figure, so for that
 // shape "na" means "no observation this bar", not "no feed" — and its update
 // activity has to be measured on arrivals rather than on changes.
-barsSinceValue(src, step) =>
+barsSinceValue(src, step, t) =>
     var int n = 999
+    var int valueT = na
     if step
-        n := na(src) ? n + 1 : 0
+        if not na(src)
+            valueT := t
+        n := na(valueT) ? 999 : math.round((t - valueT) / 14400000.0)
     n
 
 // Canonical funding: a decimal fraction per settlement, whatever the plot uses.
@@ -687,16 +843,36 @@ barsSinceValue(src, step) =>
 // it is the whole of the printed rate.
 fundScale = fundUnit == "Percent (0.01 = 0.01%)" ? 0.01 : fundUnit == "Basis points (1 = 0.01%)" ? 0.0001 : 1.0
 fundCanon = extFunding * fundScale
+
+// THE ADAPTER SAMPLE FOR A CONTEXT BAR is the value the plot held on the last
+// chart bar BEFORE the new 4H period opened — the close of the 4H bar the
+// context reports, on every timeframe. Reading the current chart bar instead
+// would pair a closed 4H context with a value from the bar still forming, which
+// repaints on a live bar and is a different moment on a 4H chart than on a 5m.
+// Held between context bars, so every reading below is the sampled value.
+fundPrev = fundCanon[1]
+etfPrev  = extEtf[1]
+liqLPrev = extLiqL[1]
+liqSPrev = extLiqS[1]
+var float fundCtx = na
+var float etfCtx  = na
+var float liqLCtx = na
+var float liqSCtx = na
+if newCtx
+    fundCtx := fundPrev
+    etfCtx  := etfPrev
+    liqLCtx := liqLPrev
+    liqSCtx := liqSPrev
 etfNaGated   = etfShape == "Daily value, na except on a new observation"
 etfDailyMode = etfShape == "Daily value, repeated within the day"
 
-// staleBars() and onChartClose() read the RAW input, before canonicalisation:
-// the wiring test compares against the chart's close, and a positive rescale
-// cannot change whether a value moved.
-fdHeld = staleBars(extFunding, newCtx)
-etHeld = staleBars(extEtf, newCtx)
-lLHeld = staleBars(extLiqL, newCtx)
-lSHeld = staleBars(extLiqS, newCtx)
+// onChartClose() reads the RAW input, before canonicalisation: the wiring test
+// compares against the chart's close. staleBars() reads the sample; a positive
+// rescale cannot change whether a value moved.
+fdHeld = staleBars(fundPrev, newCtx, rT)
+etHeld = staleBars(etfPrev, newCtx, rT)
+lLHeld = staleBars(liqLPrev, newCtx, rT)
+lSHeld = staleBars(liqSPrev, newCtx, rT)
 fdWired = not onChartClose(extFunding)
 etWired = not onChartClose(extEtf)
 lLWired = not onChartClose(extLiqL)
@@ -705,15 +881,15 @@ lSWired = not onChartClose(extLiqS)
 adapterStat(enabled, src, wired, held, staleAfter) =>
     not enabled ? 0 : na(src) ? 0 : not wired ? 1 : held > staleAfter ? 2 : held >= 1 ? 3 : 4
 
-fdStat = adapterStat(fundingOn, extFunding, fdWired, fdHeld, BARS_STALE_FUNDING)
+fdStat = adapterStat(fundingOn, fundCtx, fdWired, fdHeld, BARS_STALE_FUNDING)
 // An na-gated source proves it is wired the instant it produces an na: the
 // chart's own close is never na, so the wiring test that works for the other
 // three adapters is neither needed nor usable here.
-etfObsAge = barsSinceValue(extEtf, newCtx)
-etfNaSeen = ta.highest(na(extEtf) ? 1.0 : 0.0, 200) > 0
-etStat = not etfOn ? 0 : etfNaGated ? (not (etfNaSeen or etWired) ? 1 : etfObsAge > BARS_STALE_ETF ? 2 : etfObsAge >= 1 ? 3 : 4) : adapterStat(etfOn, extEtf, etWired, etHeld, BARS_STALE_ETF)
-lLStat = adapterStat(liqLOn, extLiqL, lLWired, lLHeld, BARS_STALE_LIQ)
-lSStat = adapterStat(liqSOn, extLiqS, lSWired, lSHeld, BARS_STALE_LIQ)
+etfObsAge = barsSinceValue(etfPrev, newCtx, rT)
+etfNaSeen = ta.highest(na(extEtf) ? 1.0 : 0.0, 200)[1] > 0
+etStat = not etfOn ? 0 : etfNaGated ? (not (etfNaSeen or etWired) ? 1 : etfObsAge > BARS_STALE_ETF ? 2 : etfObsAge >= 1 ? 3 : 4) : adapterStat(etfOn, etfCtx, etWired, etHeld, BARS_STALE_ETF)
+lLStat = adapterStat(liqLOn, liqLCtx, lLWired, lLHeld, BARS_STALE_LIQ)
+lSStat = adapterStat(liqSOn, liqSCtx, lSWired, lSHeld, BARS_STALE_LIQ)
 
 fundOK = fdStat >= 3
 etfOK  = etStat >= 3
@@ -727,6 +903,11 @@ liqOK  = liqLOK and liqSOK
 // premium and the participation ratio need two symbols, and the four adapters
 // are chart-level series with no symbol at all. A missing observation is pushed
 // as na so the window keeps its alignment and its sample set stays honest.
+//
+// bT is the context bar time of every append. All buffers are appended together,
+// so index i from the newest end is the same context bar in each of them, and bT
+// is what lets a window be a length of time instead of a number of appends.
+var array<int>   bT     = array.new_int(0)
 var array<float> bOi    = array.new_float(0)   // valid OI observations only
 var array<float> bOi4   = array.new_float(0)
 var array<float> bOi24  = array.new_float(0)
@@ -748,10 +929,17 @@ ETF_MAXBACK = 90    // 15 calendar days: five sessions survive two weekends and 
 // BOTH endpoints of a change must be valid observations. An earlier build only
 // checked that the OLDER value was positive, so a zero tick on the current bar
 // produced 0/x - 1 = -100% and fed it straight into the normalisation window.
-premiumRaw = not na(spotC) and not na(rC) and spotC > 0 ? rC / spotC - 1 : na
-partOKRaw  = not na(rvolSpotRaw) and not na(rvolPerpRaw) and rvolPerpRaw > 0 and rvolSpotRaw > 0
+//
+// Both cross-feed measures also require the spot bar and the reference bar to be
+// the SAME bar. Each feed may be usable while one is a bar behind the other, and
+// a premium between two different four-hour periods is not a premium.
+premiumRaw  = spotSync and spotC > 0 and rC > 0 ? rC / spotC - 1 : na
+// Spot volume belongs to the spot bar. It is a sample of this context bar only
+// if that is the bar it came from.
+rvolSpotU   = spotSync ? rvolSpotRaw : na
+partOKRaw   = not na(rvolSpotU) and not na(rvolPerpRaw) and rvolPerpRaw > 0 and rvolSpotU > 0
 // Log ratio so a spot surge and a perp surge are symmetric around zero.
-partRawU   = partOKRaw ? math.log(rvolSpotRaw / rvolPerpRaw) : na
+partRawU    = partOKRaw ? math.log(rvolSpotU / rvolPerpRaw) : na
 
 // Liquidation balance. The ratio is dimensionless, which is NOT the same as
 // unit-free: (L - S) / (L + S) subtracts one feed from the other, so it means
@@ -759,27 +947,30 @@ partRawU   = partOKRaw ? math.log(rvolSpotRaw / rvolPerpRaw) : na
 // same provider. Two mismatched scales also land inside [-1, +1] and look
 // perfectly reasonable. So the pairing has to be declared, and without the
 // declaration the balance is not computed at all.
-liqSum   = (na(extLiqL) ? 0.0 : extLiqL) + (na(extLiqS) ? 0.0 : extLiqS)
-liqBalU  = liqSum > 0 ? ((na(extLiqL) ? 0.0 : extLiqL) - (na(extLiqS) ? 0.0 : extLiqS)) / liqSum : na
+liqSum   = (na(liqLCtx) ? 0.0 : liqLCtx) + (na(liqSCtx) ? 0.0 : liqSCtx)
+liqBalU  = liqSum > 0 ? ((na(liqLCtx) ? 0.0 : liqLCtx) - (na(liqSCtx) ? 0.0 : liqSCtx)) / liqSum : na
 liqBalOK = liqLOK and liqSOK and pairedOn
 
 if newCtx
+    bufPush(bT, rT, BUF_CAP)
     bufPush(bOi, oiObs ? oiRaw : na, BARS_PER_DAY + 1)
-    // Change over one and six context bars, each requiring BOTH endpoints to be
-    // real observations. bOi has just been appended, so index 0 is this bar.
+    // Change over 4 and 24 HOURS, each requiring BOTH endpoints to be real
+    // observations. bOi has just been appended, so index 0 is this bar; the
+    // earlier endpoint is the sample whose context bar opened exactly that long
+    // before, which is one and six appends back only while no bar is missing.
     o0 = bufAt(bOi, 0)
-    o1 = bufAt(bOi, 1)
-    o6 = bufAt(bOi, BARS_PER_DAY)
+    o1 = bufAtTime(bOi, bT, rT - CTX_MS, BARS_PER_DAY + 1)
+    o6 = bufAtTime(bOi, bT, rT - DAY_MS, BARS_PER_DAY + 1)
     bufPush(bOi4,  not na(o0) and not na(o1) and o1 > 0 ? o0 / o1 - 1 : na, BUF_CAP)
     bufPush(bOi24, not na(o0) and not na(o6) and o6 > 0 ? o0 / o6 - 1 : na, BUF_CAP)
     bufPush(bPrem, premiumRaw, BUF_CAP)
     bufPush(bPart, partRawU, BUF_CAP)
-    bufPush(bRvSp, rvolSpotRaw, BUF_CAP)
+    bufPush(bRvSp, rvolSpotU, BUF_CAP)
     bufPush(bRvPp, rvolPerpRaw, BUF_CAP)
-    bufPush(bFund, fundingOn ? fundCanon : na, BUF_CAP)
-    bufPush(bEtfIn, etfOn ? extEtf : na, ETF_MAXBACK)
-    bufPush(bLiqL, liqLOn ? extLiqL : na, BUF_CAP)
-    bufPush(bLiqS, liqSOn ? extLiqS : na, BUF_CAP)
+    bufPush(bFund, fundingOn ? fundCtx : na, BUF_CAP)
+    bufPush(bEtfIn, etfOn ? etfCtx : na, ETF_MAXBACK)
+    bufPush(bLiqL, liqLOn ? liqLCtx : na, BUF_CAP)
+    bufPush(bLiqS, liqSOn ? liqSCtx : na, BUF_CAP)
     bufPush(bLiqB, liqBalU, BUF_CAP)
 
 // --- ETF five-day flow, in whatever "five days" means for this source ------
@@ -800,17 +991,26 @@ if newCtx
 //
 // Treating a missing increment as zero is correct in the increment branch and
 // only there: a bar with no increment genuinely contributed zero flow.
+//
+// All three are bounded by TIME. The increment sum takes the samples of the last
+// five days, the calendar sum takes the samples exactly 0, 1, 2, 3 and 4 days
+// back and is na if one of them does not exist, and the observation sum looks no
+// further than ETF_MAXBACK context bars of time.
+etfNowT = bufAt(bT, 0)
 float etfIncr5 = 0.0
 for i = 0 to BARS_PER_DAY * 5 - 1
     v = bufAt(bEtfIn, i)
-    etfIncr5 += na(v) ? 0.0 : v
-etfDaily5 = bufAt(bEtfIn, 0) + bufAt(bEtfIn, BARS_PER_DAY) + bufAt(bEtfIn, BARS_PER_DAY * 2) + bufAt(bEtfIn, BARS_PER_DAY * 3) + bufAt(bEtfIn, BARS_PER_DAY * 4)
-etfObs5   = etfNaGated ? sumLastValid(bEtfIn, 5, ETF_MAXBACK) : na
+    age = etfNowT - bufAt(bT, i)
+    etfIncr5 += na(v) or na(age) or age >= 5 * DAY_MS ? 0.0 : v
+float etfDaily5 = 0.0
+for k = 0 to 4
+    etfDaily5 += bufAtTime(bEtfIn, bT, etfNowT - k * DAY_MS, BARS_PER_DAY * 4 + 1)
+etfObs5   = etfNaGated ? sumLastValid(bEtfIn, bT, 5, ETF_MAXBACK) : na
 etf5dRaw  = etfNaGated ? etfObs5 : etfDailyMode ? etfDaily5 : etfIncr5
 etfRowLbl = etfNaGated ? "ETF LAST 5 OBS" : etfDailyMode ? "ETF 5 CAL-DAY" : "ETF 30-BAR SUM"
 // Only the na-gated shape can tell a new observation from a repeat, so only it
 // can keep repeats out of the normalisation window.
-etfSample = etfNaGated ? (na(extEtf) ? na : etf5dRaw) : etf5dRaw
+etfSample = etfNaGated ? (na(etfCtx) ? na : etf5dRaw) : etf5dRaw
 
 if newCtx
     bufPush(bEtf5, etfOn ? etf5dRaw : na, BUF_CAP)
@@ -818,35 +1018,37 @@ if newCtx
 
 // ----------------------------------------------------------- 8. features ----
 atrPct    = refOK and not na(rC) and rC > 0 and not na(atr14) ? atr14 / rC : na
-volPct    = refOK ? volPctRaw : na
+volPct    = refOK ? volPctClean : na
 px24      = refOK ? px24Raw : na
 // Trend measured as distance from the confirmed daily 200MA in ATR units, so the
 // hysteresis threshold means the same thing in 2020 and in 2026.
 trendDist = dailyOK and refOK and not na(atr14) and atr14 > 0 ? (rC - dSma200) / atr14 : na
 
-oiChg4h  = oiOK ? bufAt(bOi4, 0) : na
-oiChg24h = oiOK ? bufAt(bOi24, 0) : na
+// Every buffered reading is a sample of the reference bar the clock last
+// accepted, so it needs the reference feed as well as its own.
+oiChg4h  = oiOK and refOK ? bufAt(bOi4, 0) : na
+oiChg24h = oiOK and refOK ? bufAt(bOi24, 0) : na
 // The raw perp/spot premium carries a persistent negative level offset (median
 // −0.039% over six years). Its SIGN is still the honest direction word; the
 // offset is why the intensity is a rank and never an absolute threshold.
 premium  = spotOK and refOK ? premiumRaw : na
-rvolSpot = spotOK ? rvolSpotRaw : na
+rvolSpot = spotOK and refOK ? rvolSpotU : na
 rvolPerp = refOK ? rvolPerpRaw : na
 partOK   = spotOK and refOK and partOKRaw
 partRaw  = partOK ? partRawU : na
-fundRaw  = fundOK ? fundCanon : na
+fundRaw  = fundOK ? fundCtx : na
 etf5d    = etfOK ? etf5dRaw : na
 liqBal   = liqBalOK ? liqBalU : na
 
 // --------------------------------------- 9. normalisation: percentile and z ---
 // Same window for both, so the rank and the σ always describe the same history.
 // Every measure is normalised against the VALID OBSERVATIONS in its window.
-[oiZ4U,  oiP4U,  oiN4 ] = validNorm(bufAt(bOi4, 0),  bOi4,  Z_WIN, MIN_SAMP)
-[oiZ24U, oiP24U, oiN24] = validNorm(bufAt(bOi24, 0), bOi24, Z_WIN, MIN_SAMP)
-[premZU, premPU, premN] = validNorm(premiumRaw,      bPrem, Z_WIN, MIN_SAMP)
-[partZU, partPU, partN] = validNorm(partRawU,        bPart, Z_WIN, MIN_SAMP)
-[rvSpZU, rvSpPU, rvSpN] = validNorm(rvolSpotRaw,     bRvSp, Z_WIN, MIN_SAMP)
-[rvPpZU, rvPpPU, rvPpN] = validNorm(rvolPerpRaw,     bRvPp, Z_WIN, MIN_SAMP)
+[oiZ4U,  oiP4U,  oiN4 ] = validNorm(bufAt(bOi4, 0),  bOi4,  bT, Z_WIN, MIN_SAMP)
+[oiZ24U, oiP24U, oiN24] = validNorm(bufAt(bOi24, 0), bOi24, bT, Z_WIN, MIN_SAMP)
+[premZU, premPU, premN] = validNorm(premiumRaw,      bPrem, bT, Z_WIN, MIN_SAMP)
+[partZU, partPU, partN] = validNorm(partRawU,        bPart, bT, Z_WIN, MIN_SAMP)
+[rvSpZU, rvSpPU, rvSpN] = validNorm(rvolSpotU,       bRvSp, bT, Z_WIN, MIN_SAMP)
+[rvPpZU, rvPpPU, rvPpN] = validNorm(rvolPerpRaw,     bRvPp, bT, Z_WIN, MIN_SAMP)
 
 // The four adapter windows are only walked when their adapter is on. validNorm
 // holds no state and calls no ta.* function, so a conditional call is safe here
@@ -862,24 +1064,33 @@ float liqSZU = na
 float liqSPU = na
 float liqBZU = na
 float liqBPU = na
+int   fundN  = 0
+int   etfN   = 0
+int   liqLN  = 0
+int   liqSN  = 0
+ETF_MIN = etfNaGated ? 10 : MIN_SAMP
 if fundingOn
-    [z, p, n] = validNorm(fundCanon, bFund, Z_WIN, MIN_SAMP)
+    [z, p, n] = validNorm(fundCtx, bFund, bT, Z_WIN, MIN_SAMP)
     fundZU := z
     fundPU := p
+    fundN  := n
 if etfOn
-    [z, p, n] = validNorm(etf5dRaw, bEtfS, Z_WIN, etfNaGated ? 10 : MIN_SAMP)
+    [z, p, n] = validNorm(etf5dRaw, bEtfS, bT, Z_WIN, ETF_MIN)
     etfZU := z
     etfPU := p
+    etfN  := n
 if liqLOn
-    [z, p, n] = validNorm(extLiqL, bLiqL, Z_WIN, MIN_SAMP)
+    [z, p, n] = validNorm(liqLCtx, bLiqL, bT, Z_WIN, MIN_SAMP)
     liqLZU := z
     liqLPU := p
+    liqLN  := n
 if liqSOn
-    [z, p, n] = validNorm(extLiqS, bLiqS, Z_WIN, MIN_SAMP)
+    [z, p, n] = validNorm(liqSCtx, bLiqS, bT, Z_WIN, MIN_SAMP)
     liqSZU := z
     liqSPU := p
+    liqSN  := n
 if liqLOn and liqSOn
-    [z, p, n] = validNorm(liqBalU, bLiqB, Z_WIN, MIN_SAMP)
+    [z, p, n] = validNorm(liqBalU, bLiqB, bT, Z_WIN, MIN_SAMP)
     liqBZU := z
     liqBPU := p
 
@@ -892,10 +1103,19 @@ if liqLOn and liqSOn
 // Stepped on the context clock rather than left to ta.ema(), which would advance
 // once per CHART bar and smooth forty-eight times too fast on a 5m chart. Seeded
 // with the mean of the first two samples, which is what ta.ema() does.
+//
+// A two-bar average is an average of two CONSECUTIVE context bars. If the
+// previous z it would blend with is not exactly one context bar old, there is
+// nothing consecutive to average, and it starts again from the seed.
 var float oiEma  = na
 var float oiSeed = na
+var int   oiEmaT = na
 if newCtx
     if not na(oiZ24U)
+        if not na(oiEmaT) and rT - oiEmaT != CTX_MS
+            oiEma  := na
+            oiSeed := na
+        oiEmaT := rT
         if na(oiEma) and na(oiSeed)
             oiSeed := oiZ24U
         else if na(oiEma)
@@ -903,11 +1123,16 @@ if newCtx
         else
             oiEma := oiEma + (2.0 / 3.0) * (oiZ24U - oiEma)
 
-oiZ4   = oiOK ? oiZ4U : na
-oiZ24  = oiOK ? oiZ24U : na
-oiZ24s = oiOK ? oiEma : na
-oiP4   = oiOK ? oiP4U : na
-oiP24  = oiOK ? oiP24U : na
+// Like the changes they rank, these are samples of the reference bar, so they
+// need the reference feed as well as their own.
+oiZ4   = oiOK and refOK ? oiZ4U : na
+oiZ24  = oiOK and refOK ? oiZ24U : na
+// The average exists only on a bar that updated it. On a bar with no z the old
+// average is not this bar's reading, and on the first bar after a restart there
+// is a seed and no average yet. Either way the ladder is given nothing.
+oiZ24s = oiOK and refOK and oiEmaT == rT ? oiEma : na
+oiP4   = oiOK and refOK ? oiP4U : na
+oiP24  = oiOK and refOK ? oiP24U : na
 premZ  = na(premium) ? na : premZU
 premP  = na(premium) ? na : premPU
 partZ  = partOK ? partZU : na
@@ -943,52 +1168,71 @@ liqBP  = liqBalOK ? liqBPU : na
 // that call site's `var` permanently out of step. They advance only when `step`
 // is true, so one 4H bar is one state transition on every chart timeframe.
 
+// A BAR WITHOUT A READING IS NOT A STATE. Both ladders below keep two things
+// apart:
+//   the level SHOWN   0 on a bar with no input. A feed that goes stale must not
+//                     leave its last reading standing as a live anomaly.
+//   the level HELD    the level on the last bar that had a reading. A missing
+//                     reading does not touch it, and the next reading is judged
+//                     FROM it: between exit and entry the state is whatever it
+//                     was, however long the gap.
+// Starting again from 0 after a gap instead read "between the thresholds" as
+// normal. A trend 0.41 ATR above the mean, above it before the gap and never
+// below, announced "near 200d" and one bar later "above 200d".
+// Each ladder also returns whether THIS context bar had a reading, and a
+// transition is judged only on a bar that did, against the held level: across a
+// gap an unchanged state is silent and a changed one is announced once. With no
+// reading since the script loaded, the held level is 0.
+//
 // Two-level magnitude ladder with hysteresis, driven by |z| ONLY. The result is
 // an intensity, 0/1/2. It carries no direction — that comes from the raw value.
 // A function-local `var` gives every call site independent state, so one
-// definition serves all measures.
+// definition serves all measures. Returns [shown, held before this bar, has a
+// reading].
 mag(z, e1, x1, e2, x2, step) =>
-    var int lvl = 0
-    var int lastConf = 0
-    prev = lastConf
+    var int  lvl  = 0
+    var int  held = 0
+    var bool has  = false
+    prev = held
     if step
-        if na(z)
-            // No input, no state. A feed that goes stale must not leave its last
-            // reading standing as a live anomaly — that is the failure this
-            // branch exists to prevent.
-            lvl := 0
-        else
+        has := not na(z)
+        if has
             a = math.abs(z)
-            if lvl == 0
-                lvl := a >= e2 ? 2 : a >= e1 ? 1 : 0
+            if held == 0
+                held := a >= e2 ? 2 : a >= e1 ? 1 : 0
             else if a < x1
-                lvl := 0
-            else if lvl == 2 and a < x2
-                lvl := 1
-            else if lvl == 1 and a >= e2
-                lvl := 2
-        lastConf := lvl
-    [lvl, prev]
+                held := 0
+            else if held == 2 and a < x2
+                held := 1
+            else if held == 1 and a >= e2
+                held := 2
+        lvl := has ? held : 0
+    [lvl, prev, has]
 
 // Signed three-level Schmitt for measures whose raw value IS the deviation, so
 // the threshold and the direction are the same quantity — trend distance in ATR
 // units. Sign of the state equals the sign of the raw by construction, asserted
 // in the test suite rather than assumed.
+//
+// From one bar to the next it leaves a side before it takes the other, so a bar
+// that jumps straight across reads 0 first. After a gap there is no bar in
+// between to read 0 on: the first reading back takes its own side at once.
 sch(x, enter, exit, step) =>
-    var int st = 0
-    var int lastConf = 0
-    prev = lastConf
+    var int  st   = 0
+    var int  held = 0
+    var bool has  = false
+    prev = held
     if step
-        if na(x)
-            st := 0
-        else if st == 0
-            st := x >= enter ? 1 : x <= -enter ? -1 : 0
-        else if st == 1 and x < exit
-            st := 0
-        else if st == -1 and x > -exit
-            st := 0
-        lastConf := st
-    [st, prev]
+        gap = not has
+        has := not na(x)
+        if has
+            left = held == 1 and x < exit or held == -1 and x > -exit
+            if left
+                held := 0
+            if held == 0 and (gap or not left)
+                held := x >= enter ? 1 : x <= -enter ? -1 : 0
+        st := has ? held : 0
+    [st, prev, has]
 
 // Instantaneous, unsmoothed, no state. See the stability audit: for these
 // measures nothing made the label readable without destroying the extremes the
@@ -997,19 +1241,20 @@ imp(z, e1, e2) =>
     na(z) ? 0 : math.abs(z) >= e2 ? 2 : math.abs(z) >= e1 ? 1 : 0
 
 // --- REGIME ---
-[trSt,    trPrev]    = sch(trendDist, TR_ENTER, TR_EXIT, newCtx)
-[oi24Lvl, oi24PrevL] = mag(oiZ24s, OI_ENTER, OI_EXIT, OI_XENTER, OI_XEXIT, newCtx)
+[trSt,    trPrev,    trHas]   = sch(trendDist, TR_ENTER, TR_EXIT, newCtx)
+[oi24Lvl, oi24PrevL, oi24Has] = mag(oiZ24s, OI_ENTER, OI_EXIT, OI_XENTER, OI_XEXIT, newCtx)
 
 // --- CONTEXT --- slow feeds; daily by nature, so not flicker-prone.
-[fdLvl, fdPrevL] = mag(fundZ, FUND_ENTER, FUND_EXIT, FUND_XENTER, FUND_XEXIT, newCtx)
-[etLvl, etPrevL] = mag(etfZ, ETF_ENTER, ETF_EXIT, ETF_XENTER, ETF_XEXIT, newCtx)
-[lqLLvlRaw, lqLPrevL] = mag(liqLZ, LIQ_ENTER, LIQ_EXIT, LIQ_XENTER, LIQ_XEXIT, newCtx)
-[lqSLvlRaw, lqSPrevL] = mag(liqSZ, LIQ_ENTER, LIQ_EXIT, LIQ_XENTER, LIQ_XEXIT, newCtx)
+[fdLvl, fdPrevL, fdHas] = mag(fundZ, FUND_ENTER, FUND_EXIT, FUND_XENTER, FUND_XEXIT, newCtx)
+[etLvl, etPrevL, etHas] = mag(etfZ, ETF_ENTER, ETF_EXIT, ETF_XENTER, ETF_XEXIT, newCtx)
 // Liquidation volume has a floor at zero, so only the upper tail is an event. A
 // below-average liquidation bar is not "unusually few liquidations", it is a
-// quiet market, and this panel has nothing to say about it.
-lqLLvl = not na(liqLZ) and liqLZ > 0 ? lqLLvlRaw : 0
-lqSLvl = not na(liqSZ) and liqSZ > 0 ? lqSLvlRaw : 0
+// quiet market, and this panel has nothing to say about it. The ladder is given
+// 0 there: |z| would hold a spike through a quiet bar and announce it again on
+// the next reading over the exit threshold.
+upper(z) => na(z) ? na : math.max(z, 0.0)
+[lqLLvl, lqLPrevL, lqLHas] = mag(upper(liqLZ), LIQ_ENTER, LIQ_EXIT, LIQ_XENTER, LIQ_XEXIT, newCtx)
+[lqSLvl, lqSPrevL, lqSHas] = mag(upper(liqSZ), LIQ_ENTER, LIQ_EXIT, LIQ_XENTER, LIQ_XEXIT, newCtx)
 
 // --- IMPULSE --- fired from the RAW z, deliberately: the point of an impulse is
 // that it is reported the moment it happens.
@@ -1044,16 +1289,17 @@ rpDir   = na(rvolPerpZ) ? 0 : dirOf(rvolPerpZ)
 // label takes the two axes separately.
 oi24St = oi24Lvl * oi24Dir
 
-// Previous-context-bar directions, held on the context clock. Bar history would
-// mean the previous CHART bar, which on a 5m chart is the same 4H bar and would
-// report every transition as "nothing changed".
+// Directions on the last context bar that HAD a reading, held on the context
+// clock. Bar history would mean the previous CHART bar, which on a 5m chart is
+// the same 4H bar and would report every transition as "nothing changed".
 var int oi24DirP = 0
 var int fdDirP   = 0
 var int etDirP   = 0
 oi24DirPrev = oi24DirP
 fdDirPrev   = fdDirP
 etDirPrev   = etDirP
-// Previous intensity of each impulse, for the "fired this bar only" event gate.
+// Intensity of each impulse on the last context bar that had a reading, for the
+// "fired this bar only" event gate.
 var int oi4LvlP = 0
 var int pmLvlP  = 0
 var int ptLvlP  = 0
@@ -1098,7 +1344,7 @@ trendPhrase(st) =>
 // statWord / statWordD describe a TIMESTAMP-VERIFIED feed. The symbol returns
 // its own bar time, so the lag is measured and FRESH means fresh.
 statWord(s)  => s == 4 ? "FRESH" : s == 3 ? "1 BAR OLD" : s == 2 ? "STALE" : s == 1 ? "MISCONFIGURED" : "UNAVAILABLE"
-statWordD(s) => s == 4 ? "FRESH" : s == 3 ? "1D OLD" : s == 2 ? "STALE" : s == 1 ? "MISCONFIGURED" : "UNAVAILABLE"
+statWordD(s) => s == 4 ? "FRESH" : s == 3 ? "OLD" : s == 2 ? "STALE" : s == 1 ? "MISCONFIGURED" : "UNAVAILABLE"
 // adaptWord describes an input.source() adapter, which has no upstream timestamp
 // at all. The only observable is whether the number moved, so these words report
 // UPDATE ACTIVITY and deliberately never say "fresh". A live feed repeating a
@@ -1117,18 +1363,55 @@ adaptWord(s) => s == 4 ? "ACTIVE" : s == 3 ? "UNCHANGED 1 BAR" : s == 2 ? "LIKEL
 // rather than as a bug.
 SIG = " [σ]"
 
-trendLbl = not dailyOK ? "DATA UNAVAILABLE" : trendPhrase(trSt)
-volLbl   = na(volPct) ? "DATA UNAVAILABLE" : volPct > 80 ? "HIGH" : volPct > 55 ? "ELEVATED" : volPct < 20 ? "COMPRESSED" : "NORMAL"
-oi24Lbl  = not oiOK ? "DATA UNAVAILABLE" : oiPhrase(oi24Lvl, oi24Dir) + SIG
-oi4Lbl   = not oiOK ? "DATA UNAVAILABLE" : oiPhrase(oi4Lvl, oi4Dir) + SIG
-fundLbl  = not fundOK ? adaptWord(fdStat) : fundPhrase(fdLvl, fdDir) + SIG
-premLbl  = na(premium) ? "DATA UNAVAILABLE" : premPhrase(pmLvl, pmDir) + SIG
-partLbl  = not partOK ? "DATA UNAVAILABLE" : partPhrase(ptLvl, ptDir) + SIG
-rsLbl    = na(rvolSpotZ) ? "DATA UNAVAILABLE" : rvolPhrase(rsLvl, rsDir) + SIG
-rpLbl    = na(rvolPerpZ) ? "DATA UNAVAILABLE" : rvolPhrase(rpLvl, rpDir) + SIG
-etfLbl   = not etfOK ? adaptWord(etStat) : etfPhrase(etLvl, etDir) + SIG
-liqLLbl  = not liqLOK ? adaptWord(lLStat) : liqPhrase(lqLLvl, "LONG") + SIG
-liqSLbl  = not liqSOK ? adaptWord(lSStat) : liqPhrase(lqSLvl, "SHORT") + SIG
+// WHY A READING IS ABSENT, in the first cause that applies. A measure with no
+// z-score has no intensity, and "no intensity" used to print as NORMAL — the one
+// word that must never stand in for "not measured".
+//   feed     the word for an unusable feed, "" when every feed it needs is usable
+//   synced   the feeds it combines carry the same bar time
+//   raw      the raw measurement exists (its window could be filled)
+//   z, n     the normalised value and the sample count behind it
+feedWhy(st) => st >= 3 ? "" : st == 2 ? "STALE" : "DATA UNAVAILABLE"
+noRead(feed, synced, raw, z, n, minN) =>
+    feed != "" ? feed : not synced ? "TIME MISMATCH" : na(raw) ? "INSUFFICIENT SAMPLE" : not na(z) ? "" : n < minN ? "INSUFFICIENT SAMPLE" : "NO VARIATION"
+
+refWhy   = feedWhy(refStat)
+spotWhy  = refWhy != "" ? refWhy : feedWhy(spotStat)
+oiWhy    = oiLooksNotional ? "UNIT MISMATCH" : refWhy != "" ? refWhy : feedWhy(oiStat)
+// The daily value is a 200-day mean of consecutive closed days. A daily feed
+// that answers but cannot fill that window is short of history, not missing.
+dailyWhy = dailyOK ? "" : na(dT) ? "DATA UNAVAILABLE" : na(dSma200) ? "INSUFFICIENT SAMPLE" : "STALE"
+
+// OI 24H is read through its two-bar average. On the first bar after a break
+// there is a change and a z but no average, so no state — and that bar must not
+// print NORMAL beside a z of four.
+oi24WhyZ = noRead(oiWhy, oiSync, oiChg24h, oiZ24, oiN24, MIN_SAMP)
+oi24Why  = oi24WhyZ == "" and na(oiZ24s) ? "INSUFFICIENT SAMPLE" : oi24WhyZ
+oi4Why   = noRead(oiWhy, oiSync, oiChg4h, oiZ4, oiN4, MIN_SAMP)
+premWhy  = noRead(spotWhy, spotSync, premium, premZ, premN, MIN_SAMP)
+partWhy  = noRead(spotWhy, spotSync, partRaw, partZ, partN, MIN_SAMP)
+rsWhy    = noRead(spotWhy, spotSync, rvolSpot, rvolSpotZ, rvSpN, MIN_SAMP)
+rpWhy    = noRead(refWhy, true, rvolPerp, rvolPerpZ, rvPpN, MIN_SAMP)
+trendWhy = dailyWhy != "" ? dailyWhy : refWhy != "" ? refWhy : na(trendDist) ? "INSUFFICIENT SAMPLE" : ""
+volWhy   = refWhy != "" ? refWhy : na(volPct) ? "INSUFFICIENT SAMPLE" : ""
+// An adapter keeps its own activity word while it is not usable; once it is, a
+// missing z is a short or flat window like any other.
+fundWhy  = not fundOK ? adaptWord(fdStat) : noRead("", true, fundRaw, fundZ, fundN, MIN_SAMP)
+etfWhy   = not etfOK ? adaptWord(etStat) : noRead("", true, etf5d, etfZ, etfN, ETF_MIN)
+liqLWhy  = not liqLOK ? adaptWord(lLStat) : noRead("", true, liqLCtx, liqLZ, liqLN, MIN_SAMP)
+liqSWhy  = not liqSOK ? adaptWord(lSStat) : noRead("", true, liqSCtx, liqSZ, liqSN, MIN_SAMP)
+
+trendLbl = trendWhy != "" ? trendWhy : trendPhrase(trSt)
+volLbl   = volWhy != "" ? volWhy : volPct > 80 ? "HIGH" : volPct > 55 ? "ELEVATED" : volPct < 20 ? "COMPRESSED" : "NORMAL"
+oi24Lbl  = oi24Why != "" ? oi24Why : oiPhrase(oi24Lvl, oi24Dir) + SIG
+oi4Lbl   = oi4Why != "" ? oi4Why : oiPhrase(oi4Lvl, oi4Dir) + SIG
+fundLbl  = fundWhy != "" ? fundWhy : fundPhrase(fdLvl, fdDir) + SIG
+premLbl  = premWhy != "" ? premWhy : premPhrase(pmLvl, pmDir) + SIG
+partLbl  = partWhy != "" ? partWhy : partPhrase(ptLvl, ptDir) + SIG
+rsLbl    = rsWhy != "" ? rsWhy : rvolPhrase(rsLvl, rsDir) + SIG
+rpLbl    = rpWhy != "" ? rpWhy : rvolPhrase(rpLvl, rpDir) + SIG
+etfLbl   = etfWhy != "" ? etfWhy : etfPhrase(etLvl, etDir) + SIG
+liqLLbl  = liqLWhy != "" ? liqLWhy : liqPhrase(lqLLvl, "LONG") + SIG
+liqSLbl  = liqSWhy != "" ? liqSWhy : liqPhrase(lqSLvl, "SHORT") + SIG
 liqBLbl  = not liqOK ? "DATA UNAVAILABLE" : not pairedOn ? "DATA INCOMPARABLE" : lqBDir > 0 ? "MORE LONG LIQUIDATIONS" : lqBDir < 0 ? "MORE SHORT LIQUIDATIONS" : "BALANCED"
 
 // -------------------------------- 13. Decision vocabulary (display only) ----
@@ -1152,23 +1435,26 @@ liqBLbl  = not liqOK ? "DATA UNAVAILABLE" : not pairedOn ? "DATA INCOMPARABLE" :
 // this project's action layer found no direction-consistent edge in any trend
 // state.
 trendScore = (trSt > 0 ? 1 : trSt < 0 ? -1 : 0) + (na(dMom12w) ? 0 : dMom12w > 0 ? 1 : dMom12w < 0 ? -1 : 0)
-kTrendWord = not dailyOK or na(dMom12w) ? "No data" : trendScore >= 2 ? "Strong uptrend" : trendScore == 1 ? "Uptrend" : trendScore == 0 ? "Neutral" : trendScore == -1 ? "Downtrend" : "Strong downtrend"
+// "No data" is a feed that is not there; "Not enough history" is a window that
+// cannot be filled yet. Neither may read as a state.
+kNoWord(why) => why == "INSUFFICIENT SAMPLE" or why == "NO VARIATION" ? "Not enough history" : "No data"
+kTrendWord = trendWhy != "" ? kNoWord(trendWhy) : na(dMom12w) ? "Not enough history" : trendScore >= 2 ? "Strong uptrend" : trendScore == 1 ? "Uptrend" : trendScore == 0 ? "Neutral" : trendScore == -1 ? "Downtrend" : "Strong downtrend"
 
-kVolWord = na(volPct) ? "No data" : volPct > 80 ? "High" : volPct > 55 ? "Elevated" : volPct < 20 ? "Low" : "Normal"
+kVolWord = volWhy != "" ? kNoWord(volWhy) : volPct > 80 ? "High" : volPct > 55 ? "Elevated" : volPct < 20 ? "Low" : "Normal"
 
 // --- POSITIONING, from the OI 24H ladder ---
 // NORMAL covers the whole unengaged band. There is no separate "OI building"
 // tier because producing one would need a new threshold on the raw 24H change,
 // and inventing a threshold is exactly what this design is not allowed to do.
-kPosWord = not oiOK ? "No data" : oi24Lvl == 0 ? "Normal" : (oi24Lvl >= 2 ? "Extreme " : "Unusual ") + (oi24Dir > 0 ? "build" : oi24Dir < 0 ? "reduction" : "flat")
+kPosWord = oi24Why != "" ? kNoWord(oi24Why) : oi24Lvl == 0 ? "Normal" : (oi24Lvl >= 2 ? "Extreme " : "Unusual ") + (oi24Dir > 0 ? "build" : oi24Dir < 0 ? "reduction" : "flat")
 
 // --- the plain numeric that belongs beside each word ---
 // Raw measurements, stated as numbers rather than as ranks. A percentile would
 // be a research statistic; "ATR 1.8%" and "OI +0.7% / 24H" are simply what
 // happened, and the direction in the second comes from the raw sign as always.
-kTrendNum = not dailyOK ? "" : str.lower(trendPhrase(trSt))
+kTrendNum = trendWhy != "" ? "" : str.lower(trendPhrase(trSt))
 kVolNum   = na(atrPct) ? "" : "ATR " + str.tostring(atrPct * 100, "#.##") + "%"
-kPosNum   = not oiOK ? "" : "OI " + pctS(oiChg24h) + " / 24H"
+kPosNum   = na(oiChg24h) ? "" : "OI " + pctS(oiChg24h) + " / 24H"
 
 // --- one sentence per anomaly, for WATCH ---
 // Descriptions of what has already happened. None of them says what follows,
@@ -1245,7 +1531,9 @@ anomCount = array.size(aName)
 // The one pairing whose joint reading has a definition rather than a vote: price
 // direction against position direction over the same 24 hours. It is a
 // DESCRIPTION of the mechanics. It is not bullish or bearish.
-mechOK  = refOK and oiOK and not na(px24) and not na(oiChg24h)
+// px24 is the reference bar's own 24 hours and oiChg24h is built only from OI
+// observations stamped with that same bar, so the pair always spans one period.
+mechOK  = refOK and oiOK and oiSync and not na(px24) and not na(oiChg24h)
 mechPx  = dirOf(px24)
 mechOi  = dirOf(oiChg24h)
 mechLbl = not mechOK ? "INSUFFICIENT DATA" : mechPx == 0 or mechOi == 0 ? "FLAT" : mechPx > 0 and mechOi > 0 ? "PRICE UP + POSITION BUILD" : mechPx > 0 and mechOi < 0 ? "PRICE UP + POSITION REDUCTION" : mechPx < 0 and mechOi > 0 ? "PRICE DOWN + POSITION BUILD" : "PRICE DOWN + POSITION REDUCTION"
@@ -1256,7 +1544,7 @@ mechLbl = not mechOK ? "INSUFFICIENT DATA" : mechPx == 0 or mechOi == 0 ? "FLAT"
 mechSent = not mechOK or mechPx == 0 or mechOi == 0 ? "" : (mechPx > 0 ? "Price rose" : "Price fell") + " while open interest " + (mechOi > 0 ? "rose" : "fell") + ". Positions were " + (mechOi > 0 ? "added to" : "reduced") + " during the " + (mechPx > 0 ? "rise" : "fall") + "."
 
 // Attached description, never converted into an implication.
-mechNote = (fundOK ? "funding " + (fdDir > 0 ? "positive" : fdDir < 0 ? "negative" : "flat") + (fdLvl > 0 ? " (" + str.lower(fundWord(fdLvl)) + ")" : "") : "funding n/a") + " · " + (na(premium) ? "premium n/a" : "premium " + (pmDir > 0 ? "positive" : pmDir < 0 ? "negative" : "flat") + (pmLvl > 0 ? " (" + str.lower(intWord(pmLvl)) + ")" : "")) + " · " + (na(rvolPerpZ) ? "perp RVOL n/a" : "perp RVOL " + (rpLvl > 0 and rpDir > 0 ? "high" : rpLvl > 0 and rpDir < 0 ? "low" : "normal"))
+mechNote = (fundOK ? "funding " + (fdDir > 0 ? "positive" : fdDir < 0 ? "negative" : "flat") + (fdLvl > 0 ? " (" + str.lower(fundWord(fdLvl)) + ")" : "") : "funding n/a") + " · " + (premWhy != "" ? "premium n/a" : "premium " + (pmDir > 0 ? "positive" : pmDir < 0 ? "negative" : "flat") + (pmLvl > 0 ? " (" + str.lower(intWord(pmLvl)) + ")" : "")) + " · " + (rpWhy != "" ? "perp RVOL n/a" : "perp RVOL " + (rpLvl > 0 and rpDir > 0 ? "high" : rpLvl > 0 and rpDir < 0 ? "low" : "normal"))
 
 // ======================================================= 16. what changed ====
 // Compared with the last CONFIRMED context bar, so a forming bar shows a
@@ -1272,10 +1560,13 @@ chKind(lvl, dir, pLvl, pDir) =>
     // new regime, which is exactly the noise WHAT CHANGED exists to filter.
     lvl == 0 and pLvl == 0 ? 0 : lvl == pLvl and dir == pDir ? 0 : pLvl == 0 ? 1 : lvl == 0 ? 2 : 3
 
-kTr = chKind(math.abs(trSt), trSt, math.abs(trPrev), trPrev)
-kOi = chKind(oi24Lvl, oi24Dir, oi24PrevL, oi24DirPrev)
-kFd = chKind(fdLvl, fdDir, fdPrevL, fdDirPrev)
-kEt = chKind(etLvl, etDir, etPrevL, etDirPrev)
+// Judged only on a context bar that has a reading, against the last one that
+// had one (see the ladders). Every event, WHAT CHANGED line and WATCH sentence
+// about a regime reads these four and nothing else.
+kTr = trHas ? chKind(math.abs(trSt), trSt, math.abs(trPrev), trPrev) : 0
+kOi = oi24Has ? chKind(oi24Lvl, oi24Dir, oi24PrevL, oi24DirPrev) : 0
+kFd = fdHas ? chKind(fdLvl, fdDir, fdPrevL, fdDirPrev) : 0
+kEt = etHas ? chKind(etLvl, etDir, etPrevL, etDirPrev) : 0
 
 chNew = (kTr == 1 ? "  Trend entered " + str.lower(trendPhrase(trSt)) + "\n" : "") + (kOi == 1 ? "  OI 24H entered " + str.lower(oiPhrase(oi24Lvl, oi24Dir)) + "\n" : "") + (kFd == 1 ? "  Funding entered " + str.lower(fundPhrase(fdLvl, fdDir)) + "\n" : "") + (kEt == 1 ? "  ETF entered " + str.lower(etfPhrase(etLvl, etDir)) + "\n" : "")
 chNorm = (kTr == 2 ? "  Trend returned to near the 200D\n" : "") + (kOi == 2 ? "  OI 24H returned to normal\n" : "") + (kFd == 2 ? "  Funding returned to normal\n" : "") + (kEt == 2 ? "  ETF returned to normal\n" : "")
@@ -1319,10 +1610,33 @@ pushEvent(txt) =>
     // this happily for three versions.
     array.set(evStat, dup ? 1 : 0, array.get(evStat, dup ? 1 : 0) + 1)
 
-// alert() is silent unless the user created an alert on the script, so firing
-// and recording together costs nothing and keeps the two lists identical.
+// ONE ALERT PER BAR, listing every event of that bar joined by " + ", as the plan
+// alerts do. Feed failures come first, because they say how far to trust the
+// rest; the others keep the fixed order they are fired in below. The event list
+// still gets one line per event. alert() is silent unless the user created an
+// alert on the script.
+//
+// AT THE CLOSE OF THE CHART BAR that first shows the new 4H bar. The 4H bar
+// itself is closed and cannot change, but what the script has been HANDED can:
+// in the first moments of a new period one feed may deliver its bar before
+// another, and an alert sent on the first update would describe that half-arrived
+// state and never be corrected. At the close every feed has had the whole chart
+// bar to arrive, and the alert is built from the same final values the event list
+// keeps. The price is one chart bar of delay: minutes below 4H, four hours on a
+// 4H chart.
+// TO BE TESTED LIVE: what alert.freq_once_per_bar_close does with several calls on
+// a bar's last update is not documented, so nothing here relies on it.
+TS_DOWN = "data became STALE"
+TS_UP   = "data available again"
+AD_DOWN = "stopped updating (LIKELY STALE)"
+AD_UP   = "started updating again"
+barFail = array.new_string(0)
+barRest = array.new_string(0)
 fire(txt) =>
-    alert(txt, alert.freq_once_per_bar_close)
+    if str.contains(txt, TS_DOWN) or str.contains(txt, AD_DOWN)
+        array.push(barFail, txt)
+    else
+        array.push(barRest, txt)
     pushEvent(txt)
 
 // Feed status transitions. One call site each, unconditional, per-call-site var.
@@ -1341,15 +1655,10 @@ statusEvent(name, st, confirmed, down, up) =>
         prev := st
     msg
 
-// A CONFIRMED CONTEXT BAR: the context advanced AND the chart bar carrying that
-// advance has closed. At 4H this is exactly barstate.isconfirmed; below 4H it is
-// the first closed chart bar of each new 4H period, so one 4H bar still produces
-// at most one event and alerts never fire from an unfinished bar.
+// A CONFIRMED CONTEXT BAR is a new one, seen on a chart bar that has closed:
+// the first chart bar of the new 4H period. One 4H bar produces at most one
+// event of each kind.
 conf = newCtx and barstate.isconfirmed
-TS_DOWN = "data became STALE"
-TS_UP   = "data available again"
-AD_DOWN = "stopped updating (LIKELY STALE)"
-AD_UP   = "started updating again"
 seRef  = statusEvent("Reference", refStat, conf, TS_DOWN, TS_UP)
 seSpot = statusEvent("Spot", spotStat, conf, TS_DOWN, TS_UP)
 seOi   = statusEvent("Open interest", oiStat, conf, TS_DOWN, TS_UP)
@@ -1400,18 +1709,31 @@ if conf
         fire(seLl)
     if str.length(seLs) > 0
         fire(seLs)
+    barAll = array.concat(barFail, barRest)
+    if array.size(barAll) > 0
+        alert(array.join(barAll, " + "), alert.freq_once_per_bar_close)
 
-// The previous-context-bar trackers are advanced AFTER the events that read
-// them, so a transition is compared against the state it actually came from.
+// The trackers are advanced AFTER the events that read them, so a transition is
+// compared against the state it actually came from — and only by a bar that has
+// a reading, so that state is the last one MEASURED. An impulse still spiking
+// after a bar with no reading is the same spike, not a new one.
 if newCtx
-    oi24DirP := oi24Dir
-    fdDirP   := fdDir
-    etDirP   := etDir
-    oi4LvlP  := oi4Lvl
-    pmLvlP   := pmLvl
-    ptLvlP   := ptLvl
-    lqLLvlP  := lqLLvl
-    lqSLvlP  := lqSLvl
+    if oi24Has
+        oi24DirP := oi24Dir
+    if fdHas
+        fdDirP := fdDir
+    if etHas
+        etDirP := etDir
+    if not na(oiZ4)
+        oi4LvlP := oi4Lvl
+    if not na(premZ)
+        pmLvlP := pmLvl
+    if not na(partZ)
+        ptLvlP := ptLvl
+    if lqLHas
+        lqLLvlP := lqLLvl
+    if lqSHas
+        lqSLvlP := lqSLvl
 
 evCount = array.size(evTxt)
 
@@ -1453,6 +1775,9 @@ evLine(txt, cnt, oldT) =>
 // four are default symbols requiring zero configuration, which is what makes
 // "Core OK" a statement about the product rather than about the user's setup.
 coreOK  = refStat >= 3 and spotStat >= 3 and oiStat >= 3 and dailyStat >= 3
+// Usable is not the same as current. Every 4H feed on the expected bar, the
+// feeds that are combined on the same one, and the daily value not a day old.
+coreNow = coreOK and refStat == 4 and spotStat == 4 and oiStat == 4 and dailyStat == 4 and spotSync and oiSync
 nAdOn   = (fundingOn ? 1 : 0) + (etfOn ? 1 : 0) + (liqLOn ? 1 : 0) + (liqSOn ? 1 : 0)
 nAdConn = (fundOK ? 1 : 0) + (etfOK ? 1 : 0) + (liqLOK ? 1 : 0) + (liqSOK ? 1 : 0)
 
@@ -1460,7 +1785,7 @@ nAdConn = (fundOK ? 1 : 0) + (etfOK ? 1 : 0) + (liqLOK ? 1 : 0) + (liqSOK ? 1 : 
 // gets its own heading in Detailed rather than a line in a list of complaints.
 setupTxt = (fdStat == 1 ? "  Funding source not connected\n" : "") + (etStat == 1 ? "  ETF source not connected\n" : "") + (lLStat == 1 ? "  Long liquidation source not connected\n" : "") + (lSStat == 1 ? "  Short liquidation source not connected\n" : "")
 
-issueTxt = (oiLooksNotional ? "  ⚠ Open interest feed looks USD-denominated — OI readings off\n" : "") + (refStat < 3 ? "  ⚠ Reference price " + str.lower(statWord(refStat)) + "\n" : "") + (spotStat < 3 ? "  ⚠ Spot price " + str.lower(statWord(spotStat)) + "\n" : "") + (oiStat < 3 and not oiLooksNotional ? "  ⚠ Open interest " + str.lower(statWord(oiStat)) + "\n" : "") + (dailyStat < 3 ? "  ⚠ Daily 200MA " + str.lower(statWordD(dailyStat)) + "\n" : "") + (fdStat == 2 ? "  ⚠ Funding source may be stale\n" : "") + (etStat == 2 ? "  ⚠ ETF source may be stale\n" : "") + (lLStat == 2 ? "  ⚠ Long liquidation source may be stale\n" : "") + (lSStat == 2 ? "  ⚠ Short liquidation source may be stale\n" : "") + (liqLOK and liqSOK and not pairedOn ? "  ⚠ Liquidation pairing not declared — balance withheld\n" : "")
+issueTxt = (oiLooksNotional ? "  ⚠ Open interest feed looks USD-denominated — OI readings off\n" : "") + (refStat < 3 ? "  ⚠ Reference price " + str.lower(statWord(refStat)) + "\n" : "") + (spotStat < 3 ? "  ⚠ Spot price " + str.lower(statWord(spotStat)) + "\n" : "") + (oiStat < 3 and not oiLooksNotional ? "  ⚠ Open interest " + str.lower(statWord(oiStat)) + "\n" : "") + (dailyStat < 3 ? "  ⚠ Daily 200MA " + str.lower(dailyWhy) + "\n" : "") + (spotOK and refOK and not spotSync ? "  ⚠ Spot and reference bars carry different times — premium and participation withheld\n" : "") + (oiOK and refOK and not oiSync ? "  ⚠ Open interest and reference bars carry different times — OI readings withheld\n" : "") + (fdStat == 2 ? "  ⚠ Funding source may be stale\n" : "") + (etStat == 2 ? "  ⚠ ETF source may be stale\n" : "") + (lLStat == 2 ? "  ⚠ Long liquidation source may be stale\n" : "") + (lSStat == 2 ? "  ⚠ Short liquidation source may be stale\n" : "") + (liqLOK and liqSOK and not pairedOn ? "  ⚠ Liquidation pairing not declared — balance withheld\n" : "")
 
 // ------------------------------- 17d. WATCH (display only) ------------------
 // One line, and only when there is something to say. Chosen by attention
@@ -1473,7 +1798,7 @@ issueTxt = (oiLooksNotional ? "  ⚠ Open interest feed looks USD-denominated �
 // so it is not in the anomaly arrays and must not be: pushing it there would
 // change anomCount, which is a measured output the test suite asserts against
 // the engaged ladders. It competes here instead, at priority 6.
-trWatch = kTr == 0 or not dailyOK ? "" : "Trend state changed to " + str.lower(kTrendWord) + " — price moved relative to the 200-day average."
+trWatch = kTr == 0 or trendWhy != "" ? "" : "Trend state changed to " + str.lower(kTrendWord) + " — price moved relative to the 200-day average."
 
 string mainSent = ""
 if not coreOK or oiLooksNotional
@@ -2138,9 +2463,9 @@ stateCol(raw) =>
     // renderings.
     s = str.upper(str.replace_all(raw, SIG, ""))
     color c = cZebra
-    if str.contains(s, "UNAVAILABLE") or s == "INSUFFICIENT DATA" or str.contains(s, "MISCONFIGURED") or s == "NO DATA" or s == "NOT SET" or s == "NONE ENABLED"
+    if str.contains(s, "UNAVAILABLE") or str.contains(s, "INSUFFICIENT") or s == "NO VARIATION" or s == "NOT ENOUGH HISTORY" or str.contains(s, "MISCONFIGURED") or s == "NO DATA" or s == "NOT SET" or s == "NONE ENABLED"
         c := color.new(chart.fg_color, 82)
-    else if str.contains(s, "STALE") or s == "DATA INCOMPARABLE" or s == "ISSUE" or s == "CHECK" or str.contains(s, "BLOCKED")
+    else if str.contains(s, "STALE") or str.contains(s, "MISMATCH") or s == "DATA INCOMPARABLE" or s == "ISSUE" or s == "CHECK" or str.contains(s, "BLOCKED")
         c := cBadBg
     else if s == "NORMAL" or s == "FRESH" or s == "ACTIVE" or s == "BALANCED" or s == "FLAT" or s == "NEAR 200D" or s == "NORMAL RELATIVE ACTIVITY" or s == "OK" or s == "NEUTRAL"
         c := cZebra
@@ -2194,10 +2519,10 @@ val3(raw, p, z) =>
 // --- strings the panel needs in more than one place -------------------------
 // The compressed context line, for when a plan is on and the market is the
 // secondary subject. Same three states as the expanded rows, one line.
-ctxOneLine = kTrendWord + " · " + (na(volPct) ? "vol n/a" : str.lower(kVolWord) + " vol") + " · OI " + str.lower(kPosWord)
-ctxAge     = ctxAgeTxt(ctxAgeMs)
+ctxOneLine = kTrendWord + " · " + (volWhy != "" ? "vol n/a" : str.lower(kVolWord) + " vol") + " · OI " + str.lower(kPosWord)
+ctxAge     = ctxAgeTxt(ctxAgeMs) + (dailyLateTxt == "" ? "" : " · daily bar " + dailyLateTxt)
 dataBad    = not coreOK or oiLooksNotional
-healthWord = dataBad ? "DATA ISSUE" : "DATA OK"
+healthWord = dataBad ? "DATA ISSUE" : coreNow ? "DATA OK" : "DATA DELAYED"
 // Eight decimals, not four: a quantity printed shorter than the exchange's step
 // is a rounded quantity, and rounding can go UP past what was sized.
 qtyFmt(q)  => na(q) ? "n/a" : str.tostring(q, "#.########") + " " + syminfo.basecurrency
@@ -2474,7 +2799,7 @@ if showTable and barstate.islast
         // --- MARKET MECHANICS ---
         wideRow(dash, r, "MARKET MECHANICS — description, not implication", cSubBg, szRef)
         r += 1
-        measRow(dash, r, "PRICE 24H", na(px24) ? "n/a" : pctS(px24), mechPx > 0 ? "UP" : mechPx < 0 ? "DOWN" : "FLAT")
+        measRow(dash, r, "PRICE 24H", na(px24) ? "n/a" : pctS(px24), na(px24) ? (refWhy != "" ? refWhy : "INSUFFICIENT SAMPLE") : mechPx > 0 ? "UP" : mechPx < 0 ? "DOWN" : "FLAT")
         r += 1
         measRow(dash, r, "OI 24H", val3(pctS(oiChg24h), oiP24, oiZ24), oi24Lbl)
         r += 1
@@ -2489,29 +2814,29 @@ if showTable and barstate.islast
         // --- TREND / VOLATILITY ---
         wideRow(dash, r, "TREND / VOLATILITY — persistent regime", cSubBg, szRef)
         r += 1
-        measRow(dash, r, "TREND", dailyOK ? sgn2(trendDist) + " ATR from 200D" : "no daily", trendLbl)
+        measRow(dash, r, "TREND", na(trendDist) ? (dailyOK ? "no ATR" : "no daily") : sgn2(trendDist) + " ATR from 200D", trendLbl)
         r += 1
         measRow(dash, r, "VOLATILITY", "ATR " + pctS(atrPct) + "  " + pRank(volPct), volLbl)
         r += 1
-        measRow(dash, r, "MOMENTUM 12W", na(dMom12w) ? "no daily" : pctS(dMom12w), na(dMom12w) ? "DATA UNAVAILABLE" : dMom12w > 0 ? "UP OVER 12 WEEKS" : dMom12w < 0 ? "DOWN OVER 12 WEEKS" : "FLAT")
+        measRow(dash, r, "MOMENTUM 12W", na(dMom12w) ? "no daily" : pctS(dMom12w), na(dMom12w) ? (na(dT) ? "DATA UNAVAILABLE" : "INSUFFICIENT SAMPLE") : dMom12w > 0 ? "UP OVER 12 WEEKS" : dMom12w < 0 ? "DOWN OVER 12 WEEKS" : "FLAT")
         r += 1
-        measRow(dash, r, "MARKET (combined)", "200D " + (trSt > 0 ? "above" : trSt < 0 ? "below" : "near") + " + 12W " + (na(dMom12w) ? "n/a" : dMom12w > 0 ? "up" : "down"), kTrendWord)
+        measRow(dash, r, "MARKET (combined)", "200D " + (trendWhy != "" ? "n/a" : trSt > 0 ? "above" : trSt < 0 ? "below" : "near") + " + 12W " + (na(dMom12w) ? "n/a" : dMom12w > 0 ? "up" : "down"), kTrendWord)
         r += 1
 
         // --- DERIVATIVES ---
         wideRow(dash, r, "DERIVATIVES", cSubBg, szRef)
         r += 1
-        measRow(dash, r, "OI 24H", oiLooksNotional ? "REJECTED [" + (na(oiCur) ? "?" : oiCur) + "]" : oiOK ? val3(pctS(oiChg24h), oiP24, oiZ24) : "no OI", oi24Lbl)
+        measRow(dash, r, "OI 24H", oiLooksNotional ? "REJECTED [" + (na(oiCur) ? "?" : oiCur) + "]" : oiOK and refOK ? val3(pctS(oiChg24h), oiP24, oiZ24) : "no OI", oi24Lbl)
         r += 1
-        measRow(dash, r, "OI 4H *", oiOK ? val3(pctS(oiChg4h), oiP4, oiZ4) : "no OI", oi4Lbl)
+        measRow(dash, r, "OI 4H *", oiOK and refOK ? val3(pctS(oiChg4h), oiP4, oiZ4) : "no OI", oi4Lbl)
         r += 1
         measRow(dash, r, "FUNDING", fundOK ? val3(pct4(fundRaw), fundP, fundZ) : (fundingOn ? "check adapter" : "adapter off"), fundLbl)
         r += 1
         measRow(dash, r, "PREMIUM *", na(premium) ? "no spot/ref" : val3(pct4(premium), premP, premZ), premLbl)
         r += 1
-        measRow(dash, r, "LONG LIQ *", liqLOK ? val3(big(extLiqL), liqLP, liqLZ) : (liqLOn ? "check adapter" : "adapter off"), liqLLbl)
+        measRow(dash, r, "LONG LIQ *", liqLOK ? val3(big(liqLCtx), liqLP, liqLZ) : (liqLOn ? "check adapter" : "adapter off"), liqLLbl)
         r += 1
-        measRow(dash, r, "SHORT LIQ *", liqSOK ? val3(big(extLiqS), liqSP, liqSZ) : (liqSOn ? "check adapter" : "adapter off"), liqSLbl)
+        measRow(dash, r, "SHORT LIQ *", liqSOK ? val3(big(liqSCtx), liqSP, liqSZ) : (liqSOn ? "check adapter" : "adapter off"), liqSLbl)
         r += 1
         measRow(dash, r, "LIQ BALANCE", liqBalOK ? val3(sgn2(liqBal), liqBP, liqBZ) : not liqOK ? "both sides needed" : "declare shared unit", liqBLbl)
         r += 1
@@ -2595,9 +2920,11 @@ if showTable and barstate.islast
         r += 1
         measRow(dash, r, "Spot", spotSym, statWord(spotStat))
         r += 1
-        measRow(dash, r, "Open interest", oiLooksNotional ? "REJECTED — looks USD" : oiSym, oiLooksNotional ? "UNAVAILABLE" : statWord(oiStat))
+        measRow(dash, r, "Open interest", oiLooksNotional ? "REJECTED — looks USD" : oiSym, oiLooksNotional ? "UNIT MISMATCH" : statWord(oiStat))
         r += 1
-        measRow(dash, r, "Daily 200MA", "1D on reference", statWordD(dailyStat))
+        measRow(dash, r, "Same 4H bar", "spot " + (spotSync ? "yes" : "no") + " · open interest " + (oiSync ? "yes" : "no"), spotSync and oiSync ? "ALIGNED" : "TIME MISMATCH")
+        r += 1
+        measRow(dash, r, "Daily 200MA", na(dT) ? "1D on reference" : "day of " + str.format_time(dT, "yyyy-MM-dd", "UTC") + " · " + (dailyLateTxt == "" ? "on time" : dailyLateTxt), dailyOK ? statWordD(dailyStat) : dailyWhy)
         r += 1
         wideRow(dash, r, "DATA HEALTH — external adapters (update activity only, no upstream timestamp)", cSubBg, szRef)
         r += 1
@@ -2623,13 +2950,11 @@ if showTable and barstate.islast
         if modeDebug
             wideRow(dash, r, "DEBUG — internals; not a reading", color.new(#9C27B0, 45), szRef)
             r += 1
-            measRow(dash, r, "Context clock", "chart " + timeframe.period + " · ctx " + CTX_TF + " · source " + (isLTF ? "prev completed 4H" : "chart bar") + " · age " + str.tostring(ctxAgeMs / 60000.0, "#") + "m · samples " + str.tostring(array.size(bPrem)), newCtx ? "STEPPED" : "HELD")
+            measRow(dash, r, "Context clock", "chart " + timeframe.period + " · ctx " + CTX_TF + " · source last closed 4H · age " + str.tostring(ctxAgeMs / 60000.0, "#") + "m · samples " + str.tostring(array.size(bPrem)) + " · consecutive 4H bars " + str.tostring(ctxRunRaw), newCtx ? "STEPPED" : "HELD")
             r += 1
             measRow(dash, r, "Valid samples", "oi4 " + str.tostring(oiN4) + " · oi24 " + str.tostring(oiN24) + " · prem " + str.tostring(premN) + " · part " + str.tostring(partN) + " · min " + str.tostring(MIN_SAMP), "n IN WINDOW")
             r += 1
-            measRow(dash, r, "Feed status codes", "ref " + str.tostring(refStat) + " · spot " + str.tostring(spotStat) + " · oi " + str.tostring(oiStat) + " · daily " + str.tostring(dailyStat), "0..4")
-            r += 1
-            measRow(dash, r, "Adapter status codes", "fd " + str.tostring(fdStat) + " · etf " + str.tostring(etStat) + " · liqL " + str.tostring(lLStat) + " · liqS " + str.tostring(lSStat), "0..4")
+            measRow(dash, r, "Feed status codes", "ref " + str.tostring(refStat) + " · spot " + str.tostring(spotStat) + " · oi " + str.tostring(oiStat) + " · daily " + str.tostring(dailyStat) + " · fd " + str.tostring(fdStat) + " · etf " + str.tostring(etStat) + " · liqL " + str.tostring(lLStat) + " · liqS " + str.tostring(lSStat), "0..4")
             r += 1
             measRow(dash, r, "Intensity levels", "oi24 " + str.tostring(oi24Lvl) + " · oi4 " + str.tostring(oi4Lvl) + " · prem " + str.tostring(pmLvl) + " · fund " + str.tostring(fdLvl) + " · etf " + str.tostring(etLvl) + " · part " + str.tostring(ptLvl), "0/1/2")
             r += 1

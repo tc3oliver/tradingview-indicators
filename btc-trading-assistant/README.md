@@ -83,7 +83,7 @@ the tool deciding where your idea is wrong.
 
 | Row | What it means | What it does **not** mean |
 |---|---|---|
-| `4H CONTEXT` header | Whether the four core feeds are healthy, and how long ago the 4H bar behind these readings closed. Below 4H the readings are the last **completed** 4H bar, held for the period, so they cannot repaint. | Not a live 4H reading on a 15m chart. The panel prints the age precisely so you cannot assume it refreshes. |
+| `4H CONTEXT` header | Whether the four core feeds are healthy, and how long ago the 4H bar behind these readings closed. On every timeframe, 4H included, the readings are the last **completed** 4H bar, held for the period, so they cannot repaint and are the same on a 5m, 15m, 1H and 4H chart. | Not a live 4H reading on a 15m chart. The panel prints the age precisely so you cannot assume it refreshes. |
 | `MARKET` | Where price sits relative to the confirmed daily 200MA, combined with the sign of 12-week momentum. | Not a forecast. "Strong uptrend" describes the past. |
 | `VOLATILITY` | How unusual current realised volatility is against its own history. | Not a risk instruction. |
 | `POSITIONING` | Whether the 24H open-interest change is unusual, and in which direction. Direction always comes from the raw sign. | Not bullish or bearish. Positions building is not a prediction. |
@@ -491,6 +491,14 @@ closed bar is the one timing that behaves identically on every data feed and tha
 the offline suite can execute end to end. Choose Intrabar if you want to know the
 moment it happens.
 
+### Market context alerts
+
+The same alert also carries changes in the 4H context: a trend, open-interest,
+funding or ETF state that changed, a one-bar spike, or a feed that failed or came
+back. They are sent at the close of the first chart bar of a new 4H period, one
+message per bar. Several events on one bar are joined with ` + `, feed failures
+first.
+
 ### When the plan refuses to size
 
 Two conditions block the plan outright. Each says which one it is and what to do; market
@@ -619,8 +627,9 @@ could move the t-statistic, but not by the factor of forty the edge would need.
 
 Other limitations worth knowing:
 
-- **Market context is 4H, always.** Below 4H it is the last completed 4H bar,
-  held for the period. The panel prints how long ago it closed.
+- **Market context is 4H, always, and always closed.** On every chart timeframe,
+  4H included, it is the last completed 4H bar, held for the period. The 4H bar
+  still forming is never read. The panel prints how long ago the bar closed.
 - **Context is BTC, always.** On a non-BTC chart the panel says so rather than
   silently adapting.
 - **A USD-notional open-interest feed is rejected outright.** Notional OI moves
@@ -702,8 +711,10 @@ Do not commit, attach or upload what `npm run fetch` writes. Binance's
 default dataset is generated instead.
 
 Each section of the Pine suite runs in its own process, because the offline
-runtime does not release the memory of a finished run. One section on its own:
-`node tests/run.mjs plannerChecks` (the names are listed in `tests/run.mjs`).
+runtime does not release the memory of a finished run. Up to four run at once,
+and their output is printed in section order; `SECTIONS_AT_ONCE=1` runs them one
+after another. One section on its own: `node tests/run.mjs plannerChecks` (the
+names are listed in `tests/run.mjs`).
 
 A check that reproduces a known product defect is reported as `KNOWN ISSUE`
 and does not fail the run; it fails the day the defect stops reproducing, so

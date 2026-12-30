@@ -2,6 +2,100 @@
 
 ## Unreleased
 
+### Market data correctness
+
+The market context is now the same closed 4H state on a 5m, 15m, 1H and 4H
+chart at the same moment, and data that cannot support a reading says why
+instead of printing a normal-looking one.
+
+#### Changed
+
+- **A 4H chart reads the last completed 4H bar, like every other timeframe.**
+  It used to read the bar still forming, so the same moment showed one reading
+  on a 4H chart and another on a 15m chart, and the 4H one could change until
+  the bar closed. The chart-timeframe switch is gone, and with it seven of the
+  thirteen `request.security` calls: six remain, all `[1]` with
+  `lookahead_on`. **On a 4H chart every context reading is therefore one closed
+  bar later than before.** The daily reading is unchanged — it was already the
+  previous closed day.
+- **Windows are lengths of time, checked against bar timestamps.** `PRICE 24H`,
+  the OI changes, the 28-day slot comparison, the 30-day percentile and z-score
+  windows and the daily windows used to count bars back, so a missing bar made
+  a "24 hour" change span 28 hours without saying so. A window that cannot be
+  filled now reads `INSUFFICIENT SAMPLE` or `Not enough history`; it is never
+  stretched. A repeated bar is not counted twice, and a bar time earlier than
+  one already seen does not step the context.
+- **The 28-day slot comparison needs 21 of its 28 days, not 5.** Every weekday
+  is then represented at least three times. A bar with zero volume is not an
+  observation.
+- **Two feeds are compared only when they report the same 4H bar.** Premium,
+  participation, spot RVOL and the OI changes used to accept a feed one bar
+  behind, pairing prices or positions from different times. They now read
+  `TIME MISMATCH`, and a new Detailed row `Same 4H bar` states it.
+  Debug prints the feed and adapter status codes on one row to make room for it.
+- **No z-score or percentile without variation.** With a standard deviation of
+  zero the z-score read 0 and the percentile 100. Both are now absent and the
+  row reads `NO VARIATION`.
+- **Each reason a reading is missing has its own words**: `STALE`, `DATA
+  UNAVAILABLE`, `UNIT MISMATCH`, `TIME MISMATCH`, `INSUFFICIENT SAMPLE`,
+  `NO VARIATION`, `NOT ENOUGH HISTORY`. The header reads `DATA DELAYED` when
+  the reference feed is one bar behind.
+- **External feeds are sampled at the 4H close.** Funding, ETF flow and
+  liquidations are taken from the last chart bar before the new 4H period
+  opened, so a closed context is not paired with a value from a bar still
+  forming.
+- **A bar without a reading announces nothing.** A missing reading used to be
+  remembered as "normal". One missing open-interest bar inside an extreme
+  expansion sent `returned to normal`, `extreme flat — (n/a)`, `returned to
+  normal` and `extreme expansion` again, and repeated it 24 hours later; a
+  missing 4H bar sent `Slow trend → near 200d (n/a ATR)`; a stale OI feed or a
+  quiet funding or ETF source wrote `returned to normal` into WHAT CHANGED.
+  Events, WHAT CHANGED and WATCH now compare a reading with the last bar that
+  had one: an unchanged state is silent across the gap, a changed one is
+  reported once. Feed failures (`data became STALE`, `stopped updating`) are
+  reported as before. An impulse still spiking after a bar with no reading is
+  not announced a second time.
+- **`OI 24H` reads `INSUFFICIENT SAMPLE` on the first bar after a break**, where
+  it printed `NORMAL` beside a z-score of four: its state comes from a two-bar
+  average, and one bar is not two.
+- **The ATR starts again after a bar it cannot use.** A reference bar priced at
+  zero or below, or a gap, used to stay in `ta.atr`'s running average
+  indefinitely — a single close of 0 left the ATR about twenty times too large
+  with every feed `FRESH`. The ATR, the trend distance and realised volatility
+  are now withheld until enough priced, consecutive bars follow. The daily mean
+  and 12-week momentum are withheld the same way for a daily close of zero.
+- **The first reading after a gap continues from the state before it.** It used
+  to be judged from normal, so a reading between the exit and the entry threshold
+  was taken for normal: one missing 4H bar sent `near 200d` and then `above 200d`
+  for a trend that never left its side, and open interest, funding, ETF flow and
+  liquidations did the same. No threshold changed.
+- **A liquidation spike is announced once.** A bar well below average could hold
+  the spike open, and the next ordinary reading was announced as another.
+- **The daily bar says which day it is.** One day late still counts as `FRESH`,
+  and nothing on the panel showed it. The `Daily 200MA` row now names the day and
+  says `on time` or how late, and the header adds `daily bar 1 day late`. Two days
+  late reads `OLD`, which used to be worded `1D OLD`.
+- **One context alert per bar.** Several events on one bar are joined into one
+  message with ` + `, feed failures first, like the plan alerts. A single event
+  reads as before. RECENT EVENTS still has one line for each.
+- **The header reads `DATA DELAYED` when the daily value is `OLD`**, and the
+  OI rows no longer print a rank and σ left over from the last good bar when the
+  reference feed is stale.
+- **Context alerts are sent at the close of the chart bar, as before.** On a 4H
+  chart they therefore describe the 4H bar that closed four hours earlier —
+  the same one-bar shift as every reading. A lower-timeframe chart delivers
+  them within one of its own bars.
+
+#### Known limits
+
+- The volatility percentile needs 2,190 consecutive 4H bars. One missing bar
+  withholds it until the window is whole again.
+- External feeds carry no timestamp from their source. The panel can say a
+  value changed; it cannot say the value is the latest.
+- None of this has been run on TradingView. The offline runtime does no type
+  checking and differs from TradingView in how it serves a bar that one feed
+  lacks; `TRADINGVIEW-VALIDATION.md` items 68–86 list what to check live.
+
 ### Trade and alert correctness
 
 An open position is described by what was filled, the money figures are computed
