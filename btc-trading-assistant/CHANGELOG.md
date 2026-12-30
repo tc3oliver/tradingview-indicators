@@ -50,9 +50,10 @@ rate` and `Alert timing`.
   They replace `Decision`, `Detailed` and `Debug`. Internal codes are on
   Diagnostics only.
 - **Warnings are the first rows of every screen**, each on its own row.
-- **Decision has fewer rows.** Entry price and quantity share the size row once a
-  position is open, cost and break-even share one row, and so do margin and
-  liquidation.
+- **Decision has fewer rows once a position is open.** Entry price and quantity
+  share the size row, cost and break-even share one row, and so do margin and
+  liquidation. With no plan, or while planning, it is not always shorter than
+  before: the new `30D RANGE` row takes the place of a row saved.
 - **The title shows when the 4H bar closed**, as a UTC time, instead of its age.
   It is the same text on every timeframe.
 - **New `30D RANGE` row**: the high and low of the last 30 days and where the last

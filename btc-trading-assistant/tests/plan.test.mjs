@@ -162,28 +162,86 @@ export async function planScreenChecks() {
     // Only two series are needed, so the eighty-odd observation hooks are left
     // off: every plotted series is held for every bar. The short daily windows make
     // the daily feed usable, which is what brings the WATCH line out.
-    const lean = (src) => line(line(src.slice(0, src.indexOf('// ===================== INSTRUMENTATION'))
-      + '\nplot(rowsUsed, "t_rowsUsed", display = display.none)\nplot(anomCount, "t_anomCount", display = display.none)\n', 'D_MA_LEN', '12'), 'D_MOM_DAYS', '9');
-    // Price is below the stop: through the stop, through at load, stop beyond liquidation.
+    // The short daily windows make the daily feed usable: no DATA ISSUE, and the
+    // WATCH line. Without them the dataset has too few days, so the feed is an issue.
+    const lean = (src) => src.slice(0, src.indexOf('// ===================== INSTRUMENTATION'))
+      + '\nplot(rowsUsed, "t_rowsUsed", display = display.none)\nplot(anomCount, "t_anomCount", display = display.none)\n';
+    const daily = (src) => line(line(src, 'D_MA_LEN', '12'), 'D_MOM_DAYS', '9');
+    // THE MOST WARNINGS THAT CAN BE TRUE TOGETHER, from their conditions:
+    //   any stage   DATA ISSUE, not BTC
+    //   either      non-standard chart, or a price: through the stop, through it at
+    //               load (ACTIVE with alerts). A non-standard chart gives no price.
+    //   a sized plan  stop beyond liquidation; PLANNING also size capped, and below
+    //               the minimum order, which takes SIZE, LOSS AT STOP and MARGIN away.
+    //   non-linear instrument   nothing is sized, so none of the last two lines.
+    // No plan 3. PLANNING 6, or 5 with every plan row. ACTIVE 5.
+    const DATA = /^DATA ISSUE/, BTC = /^Chart is not BTC/, STD = /^Non-standard chart type/, THRU = /^PRICE IS AT OR THROUGH/, PRE = /^Price was already through/, LIQ = /^STOP IS AT OR BEYOND THE EST/, MIN = /^BELOW MINIMUM ORDER/, CAP = /^SIZE CAPPED/;
     const all = { nonBtc: true, target: Math.round(px * 1.2), alerts: true, alertR: true, posLev: 125 };
     const ACTIVE = { ...all, entry: Math.round(px * 1.05), stop: Math.round(px * 1.02), curStop: Math.round(px * 1.03), stage: 'Active' };
-    const PLANNING = { ...all, entry: Math.round(px * 1.05), stop: Math.round(px * 1.02), eq: 100, lev: 0.1, risk: 10, step: 1 };
+    const PLANNING = { ...all, entry: Math.round(px * 1.05), stop: Math.round(px * 1.02), eq: 100, lev: 0.1, risk: 10 };
     const MAX = { Decision: 12, 'Market detail': 35, 'Plan detail': 35, Diagnostics: 35 };
-    for (const [stage, o, warnings] of [['no plan', { nonBtc: true, nonStd: true }, 2], ['PLANNING', PLANNING, 5], ['ACTIVE', ACTIVE, 4]]) for (const mode of Object.keys(MAX)) {
+    let tallest = 0;
+    for (const [stage, o, dataOK, want, decision] of [
+      ['no plan', { nonBtc: true, nonStd: true }, true, [BTC, STD], 9],
+      ['no plan, data issue', { nonBtc: true, nonStd: true }, false, [DATA, BTC, STD], 10],
+      ['PLANNING, below the minimum order', { ...PLANNING, step: 1 }, true, [BTC, THRU, LIQ, MIN, CAP], 14],
+      ['PLANNING, below the minimum order, data issue', { ...PLANNING, step: 1 }, false, [DATA, BTC, THRU, LIQ, MIN, CAP], 15],
+      ['PLANNING, data issue', PLANNING, false, [DATA, BTC, THRU, LIQ, CAP], 17],
+      ['ACTIVE', ACTIVE, true, [BTC, THRU, PRE, LIQ], 16],
+      ['ACTIVE, data issue', ACTIVE, false, [DATA, BTC, THRU, PRE, LIQ], 17],
+    ]) for (const mode of Object.keys(MAX)) {
       let src = lean(build({ ...o, mode }));
-      if (stage === 'no plan') src = bool(src, 'Enable trade plan', false);
+      if (dataOK) src = daily(src);
+      if (stage.startsWith('no plan')) src = bool(src, 'Enable trade plan', false);
       const c = await run(data, { source: src }), t = readTable(c), n = ser(c, 't_rowsUsed').at(-1);
       const top = t.findIndex((l) => /^BTC 4H CONTEXT|^(LONG|SHORT) · /.test(l));
-      const free = mode === 'Market detail' ? 5 - t.filter((l) => /^EVENT · /.test(l)).length : 0, body = n - top + free;
-      check(n + free < TBL && t.length === n && t.at(-1) === STATEMENT && top === warnings && body <= (stage === 'no plan' && mode === 'Decision' ? 7 : MAX[mode]),
+      // Rows this bar leaves out but another could show, counted as if they were used.
+      const has = (re) => (t.some((l) => re.test(l)) ? 0 : 1);
+      const free = mode === 'Market detail' ? 5 - t.filter((l) => /^EVENT · /.test(l)).length + has(/^UNUSUAL NOW/) + has(/^WHAT CHANGED/) + (dataOK ? has(/^WATCH/) : 0) : 0, body = n - top + free;
+      tallest = Math.max(tallest, n + free);
+      check(n + free < TBL && t.length === n && t.at(-1) === STATEMENT && top === want.length && want.every((re, i) => re.test(t[i])) && body <= (stage.startsWith('no plan') && mode === 'Decision' ? 7 : MAX[mode]) && (mode !== 'Decision' || n === decision),
         `${mode}, ${stage}, busiest bar: at most ${body} rows and ${top} warnings above them, ${n + free} of the table's ${TBL}, and the last is the statement`);
-      if (mode === 'Market detail') check(ser(c, 't_anomCount').at(-1) === BUSY_ANOM && t.some((l) => /^WATCH · /.test(l)) && t.some((l) => /^UNUSUAL NOW: 6 · /.test(l)) && t.some((l) => /^WHAT CHANGED · /.test(l)) && free <= 1,
+      if (mode === 'Market detail' && dataOK) check(ser(c, 't_anomCount').at(-1) === BUSY_ANOM && t.some((l) => /^WATCH · /.test(l)) && t.some((l) => /^UNUSUAL NOW: 6 · /.test(l)) && t.some((l) => /^WHAT CHANGED · /.test(l)) && free <= 1,
         `...measured with everything Market detail can show at once: ${BUSY_ANOM} anomalies, a WATCH line, a change and events`);
       if (mode === 'Plan detail' && stage === 'ACTIVE') {
         const p = panel(c);
         check(/STOP \| initial [\d,.]+ +· +current [\d,.]+/.test(p) && /INITIAL RISK \|[^|]*at stop now/.test(p) && /LIVE \| [^|]*net [^|]*gross/.test(p) && /STOP BLOCKED BY LIQ/.test(p) && /THROUGH STOP AT LOAD/.test(p) && /stop THROUGH by/.test(p),
           'Plan detail ACTIVE: initial and current stop each labelled, initial risk and at-stop-now each labelled, and the liquidation, through-stop and through-at-load warnings all still present');
       }
+    }
+    // Independent of the list above: every warning in the script at once, which
+    // cannot happen, over the tallest screen body still fits.
+    const code = RAW.slice(RAW.indexOf('= WARNINGS ='), RAW.indexOf('= DECISION =')), warnRows = (code.match(/wideRow\(/g) ?? []).length;
+    check(warnRows === 9 && tallest === 36 && 31 + warnRows < TBL, `the tallest panel is ${tallest} rows, and even all ${warnRows} warnings over the longest screen, ${31 + warnRows} rows, fit in ${TBL}`);
+  }
+  // Here because this process is short: a run late in planAlertChecks costs far more.
+  section('PANEL — the longest plan screens, and Plan detail when the plan is unfinished');
+  {
+    const split = (c) => { const t = readTable(c), at = t.findIndex((l) => /^(LONG|SHORT) · /.test(l)); return { warn: t.slice(0, at), body: t.slice(at), last: t.at(-1) }; };
+    // THE LONGEST SCREENS WITH EVERY WARNING THEY CAN CARRY, on one market case.
+    for (const [stage, extra] of [['Planning', {}], ['Active', { rtFrom: WARM + 1 }]]) {
+      const s = split(await go([...flat(1000, WARM), [1000, 1001, 899, 900]], { entry: 1000, stop: 950, posLev: 100, nonBtc: true, lev: 0.1, stage, alerts: true, ...extra }));
+      check(s.body.length === 12 && s.warn.length === 5 && s.last === STATEMENT, `${stage}, stop 950, price 900, 100x, cap 0.1x, not BTC, data issue: 12 rows and 5 warnings, 17 in all (${s.body.length} and ${s.warn.length})`);
+    }
+    // PLAN DETAIL SAYS WHAT DECISION SAYS when the stop is missing: unfinished, not wrong.
+    const still = flat(1000, WARM, 0);
+    for (const [why, bars, o, re] of [
+      ['no stop typed', flat(1000, WARM), { entry: 1000, stop: 950, rawStop: '0.0' }, /SET STOP · enter your invalidation price/],
+      ['ATR stop with an ATR of 0', still, { entry: 1000, atr: true }, /ATR STOP CANNOT BE COMPUTED/],
+      ['position open with no stop', flat(1000, WARM), { entry: 1000, stop: 950, rawStop: '0.0', stage: 'Active' }, /SET STOP · the initial stop you placed/],
+    ]) {
+      const dec = readTable(await go(bars, o)).find((l) => re.test(l)), row = readTable(await go(bars, { ...o, mode: 'Plan detail' })).find((l) => l.startsWith('PLAN |')) ?? '';
+      check(dec != null && row === `PLAN | ${dec} | NOT SET`, `Plan detail, ${why}: the same words as Decision, and NOT SET (${row})`);
+    }
+    const wrong = panel(await go(flat(1000, WARM), { entry: 1000, stop: 1050, mode: 'Plan detail' }));
+    check(/^PLAN \| entry and stop disagree with the direction \| INVALID$/m.test(wrong), 'Plan detail: a stop that is on the wrong side is still INVALID');
+    // PLAN DETAIL ON A NON-STANDARD CHART: no multiple of a synthetic ATR, no alert that is never sent.
+    for (const stage of ['Planning', 'Active']) {
+      const p = async (nonStd) => panel(await go(flat(1000, WARM), { entry: 1000, stop: 950, stage, alerts: true, nonStd, mode: 'Plan detail' }));
+      const syn = await p(true), real = await p(false), at = (t, k) => t.split('\n').find((l) => l.startsWith(k)) ?? '';
+      const stopRow = stage === 'Active' ? 'STOP |' : 'INVALIDATION |';
+      check(/· ATR n\/a\)/.test(at(syn, stopRow)) && /· [\d.]+ ATR\)/.test(at(real, stopRow)), `${stage}, non-standard chart, Plan detail: ATR n/a beside the stop (${at(syn, stopRow)})`);
+      check(/no plan alerts on this chart type/.test(at(syn, 'DISTANCE')) && !/bar close|RECREATE/.test(at(syn, 'DISTANCE')) && /alerts bar close.*RECREATE ALERT IF EDITED/.test(at(real, 'DISTANCE')), `${stage}, non-standard chart, Plan detail: it does not say alerts are on (${at(syn, 'DISTANCE')})`);
     }
   }
 }
@@ -443,7 +501,7 @@ export async function planChecks() {
   section('PLAN — degenerate and extreme inputs');
   {
     const EXT = [
-      ['stop 0 (unset)', { entry: 1000, rawStop: '0.0', stop: 1 }],
+      ['stop 0 (unset)', { entry: 1000, stop: 950, rawStop: '0.0', stop: 1 }],
       ['manual entry 0', { rawEntry: '0.0', entry: 1000, stop: 950 }],
       ['stop equal to entry', { entry: 1000, stop: 1000 }],
       ['stop one tick from entry, 10% risk, 10x cap', { entry: 1000, stop: 999.5, tick: 0.5, risk: 10, lev: 10 }],
@@ -646,12 +704,13 @@ export async function planAlertChecks() {
       }
       // EVERY WARNING, all that can be true at once, above the plan and in order.
       const m = (p) => (L ? p : 2000 - p), bars = [...flat(1000, WARM), [1000, 1001, 899, 900].map(m)].map(([o, h, l, c]) => [o, Math.max(h, l), Math.min(h, l), c]);
-      const DATA = /^DATA ISSUE/, BTC = /^Chart is not BTC/, STD = /^Non-standard chart type/, THRU = /^PRICE IS AT OR THROUGH YOUR STOP, by /, LIQ = /^STOP IS AT OR BEYOND THE ESTIMATED LIQUIDATION/, MIN = /^BELOW MINIMUM ORDER/, CAP = /^SIZE CAPPED/;
+      const DATA = /^DATA ISSUE/, BTC = /^Chart is not BTC/, STD = /^Non-standard chart type/, THRU = /^PRICE IS AT OR THROUGH YOUR STOP, by /, PRE = /^Price was already through the stop/, LIQ = /^STOP IS AT OR BEYOND THE ESTIMATED LIQUIDATION/, MIN = /^BELOW MINIMUM ORDER/, CAP = /^SIZE CAPPED/;
       const all = { dir, entry: 1000, stop: m(950), posLev: 125, nonBtc: true, lev: 0.1, eq: 100, risk: 10, step: 1 };
       for (const [why, o, want] of [
         ['Planning, price through the stop', all, [DATA, BTC, THRU, LIQ, MIN, CAP]],
         ['Planning, non-standard chart', { ...all, nonStd: true }, [DATA, BTC, STD, LIQ, MIN, CAP]],
-        ['Active, price through the stop', { ...all, stage: 'Active' }, [DATA, BTC, THRU, LIQ]],
+        ['Active, price through the stop, no alerts', { ...all, stage: 'Active' }, [DATA, BTC, THRU, LIQ]],
+        ['Active, loaded with price through the stop', { ...all, stage: 'Active', alerts: true, rtFrom: bars.length }, [DATA, BTC, THRU, PRE, LIQ]],
         ['Active, non-standard chart', { ...all, stage: 'Active', nonStd: true }, [DATA, BTC, STD, LIQ]],
       ]) {
         for (const mode of ['Decision', 'Market detail', 'Plan detail', 'Diagnostics']) {

@@ -237,6 +237,10 @@ An alert is a notification. The stop order on your exchange protects the positio
 - **Every loss is an estimate.** A gap or slippage can lose more than the panel shows.
 - **Market data is only as good as the feeds.** A stale feed has its readings
   withdrawn. A USD-valued open-interest feed is rejected, because it moves with price.
+- **Lines can cross the panel.** TradingView can draw its current-price line and the
+  plan lines over the panel, where they look like a strike-through of the numbers:
+  move the panel with `Position`, set `Draw the plan on the chart` to `Off`, or turn
+  off the current-price line in TradingView's chart settings.
 - **Not yet confirmed on TradingView.** The tests run offline, in a
   reimplementation of Pine that does not check types or draw anything.
   [`TRADINGVIEW-VALIDATION.md`](./TRADINGVIEW-VALIDATION.md) lists what must be

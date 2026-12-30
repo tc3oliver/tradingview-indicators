@@ -545,7 +545,7 @@ async function syncChecks() {
   check(o.d.stat.oi[i] === 3 && Number.isNaN(o.v('t_oiChg24')[i]) && Number.isNaN(o.v('t_oiChg4')[i]),
     'an OI bar older than the price bar produces no OI change');
   check(/TIME MISMATCH/.test(row(o.ctx, 'OI 4H *')) && !/NORMAL/.test(row(o.ctx, 'OI 4H *')), `the OI row says TIME MISMATCH, not NORMAL (${row(o.ctx, 'OI 4H *')})`);
-  check(readTable(o.ctx).some((l) => /INSUFFICIENT DATA/.test(l)), 'market mechanics (price against OI) reads INSUFFICIENT DATA');
+  check(/\| [+-]\d[^|]*% \| NO OI: TIME MISMATCH$/.test(row(o.ctx, 'PRICE 24H')), `PRICE 24H keeps its number and says that open interest is what is missing (${row(o.ctx, 'PRICE 24H')})`);
   [n, bad, first] = against(o, 't_oiChg24', (T) => O.oiChg(all, om, T, DAY), { needs: ['ref', 'oi'] });
   check(n > 1300 && bad === 0 && fin(o.v('t_oiChg24')).length > 1300, `on every bar, OI 24H uses two OI observations stamped with their own reference bars (${n} bars, ${bad} wrong)`);
   if (first) note(first);
@@ -637,6 +637,7 @@ async function injectionChecks() {
   check(/STALE/.test(row(stRef.ctx, 'OI 24H')) && /STALE/.test(row(stRef.ctx, 'TREND')) && /DATA ISSUE/.test(head(stRef.ctx)), `stale reference: rows say STALE (${row(stRef.ctx, 'OI 24H')})`);
   check(['t_oiZ4', 't_oiZ24', 't_oiZ24s', 't_oiP4', 't_oiP24'].every((f) => Number.isNaN(stRef.v(f)[last]) && Number.isFinite(stRef.v(f)[last - 3])) && !/\dp|σ/.test(row(stRef.ctx, 'OI 24H')),
     `stale reference: the OI rows print no rank and no σ left over from the last good bar (${row(stRef.ctx, 'OI 24H')})`);
+  check(/\| STALE$/.test(row(stRef.ctx, 'PRICE 24H')), `stale reference: PRICE 24H gives the price's own reason, not open interest's (${row(stRef.ctx, 'PRICE 24H')})`);
   check(/No data/.test(row((await scene({ chart: rows, ref: without(rows, last - 2, last - 1) })).ctx, 'POSITIONING')), 'stale reference: Decision POSITIONING says No data');
 
   // --- wrong unit: USD-notional open interest ---
@@ -644,6 +645,7 @@ async function injectionChecks() {
     const u = await scene({ chart: rows.slice(-300), source: D(SRC), ...opts });
     check(fin(u.v('t_oiChg24')).length === 0 && u.d.stat.oi.at(-1) === 0, `wrong unit ${why}: no OI reading on any bar`);
     check(/UNIT MISMATCH/.test(row(u.ctx, 'OI 4H *')) && /UNIT MISMATCH/.test(row(u.ctx, 'Open interest')), `wrong unit ${why}: the rows say UNIT MISMATCH (${row(u.ctx, 'OI 4H *')})`);
+    check(/\| [+-]\d[^|]*% \| NO OI: UNIT MISMATCH$/.test(row(u.ctx, 'PRICE 24H')), `wrong unit ${why}: PRICE 24H says it is open interest that is rejected (${row(u.ctx, 'PRICE 24H')})`);
   }
 
   // --- zero values ---
