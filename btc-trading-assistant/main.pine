@@ -728,6 +728,12 @@ barsBehind(feedT) =>
 daysBehind(feedT) =>
     na(feedT) ? na : math.floor((time - feedT) / 86400000.0)
 
+// HOW LATE THE DAILY BAR IS, in days behind yesterday's. One day late still counts
+// as FRESH, so the word alone would hide it: the DATA row names the day and the
+// header says it is late.
+dailyLate    = daysBehind(dT) - 1
+dailyLateTxt = na(dailyLate) or dailyLate <= 0 ? "" : str.tostring(dailyLate, "#") + (dailyLate == 1 ? " day late" : " days late")
+
 // A bar time AHEAD of the expected one cannot happen on TradingView. It is
 // treated as no data rather than as fresh, so nothing can pass by being early.
 statOf4H(present, behind) =>
@@ -1145,20 +1151,20 @@ liqBP  = liqBalOK ? liqBPU : na
 // is true, so one 4H bar is one state transition on every chart timeframe.
 
 // A BAR WITHOUT A READING IS NOT A STATE. Both ladders below keep two things
-// apart that an earlier build kept in one variable:
-//   the level SHOWN   0 on a bar with no input, and the ladder starts again from
-//                     there. A feed that goes stale must not leave its last
-//                     reading standing as a live anomaly.
+// apart:
+//   the level SHOWN   0 on a bar with no input. A feed that goes stale must not
+//                     leave its last reading standing as a live anomaly.
 //   the level HELD    the level on the last bar that had a reading. A missing
-//                     reading does not touch it.
-// With one variable, "no reading" was remembered as level 0, so a single missing
-// bar inside an extreme reading announced "returned to normal" and then the
-// extreme again, and a stale feed announced a return to normal nobody measured.
-// Each ladder therefore also returns whether THIS context bar had a reading, and
-// a transition is judged only on a bar that did, against the held level: across
-// a gap an unchanged state is silent and a changed one is announced once. The
-// level shown on every bar is what it always was; only what it is compared with
-// has changed.
+//                     reading does not touch it, and the next reading is judged
+//                     FROM it: between exit and entry the state is whatever it
+//                     was, however long the gap.
+// Starting again from 0 after a gap instead read "between the thresholds" as
+// normal. A trend 0.41 ATR above the mean, above it before the gap and never
+// below, announced "near 200d" and one bar later "above 200d".
+// Each ladder also returns whether THIS context bar had a reading, and a
+// transition is judged only on a bar that did, against the held level: across a
+// gap an unchanged state is silent and a changed one is announced once. With no
+// reading since the script loaded, the held level is 0.
 //
 // Two-level magnitude ladder with hysteresis, driven by |z| ONLY. The result is
 // an intensity, 0/1/2. It carries no direction — that comes from the raw value.
@@ -1172,42 +1178,42 @@ mag(z, e1, x1, e2, x2, step) =>
     prev = held
     if step
         has := not na(z)
-        if not has
-            lvl := 0
-        else
+        if has
             a = math.abs(z)
-            if lvl == 0
-                lvl := a >= e2 ? 2 : a >= e1 ? 1 : 0
+            if held == 0
+                held := a >= e2 ? 2 : a >= e1 ? 1 : 0
             else if a < x1
-                lvl := 0
-            else if lvl == 2 and a < x2
-                lvl := 1
-            else if lvl == 1 and a >= e2
-                lvl := 2
-            held := lvl
+                held := 0
+            else if held == 2 and a < x2
+                held := 1
+            else if held == 1 and a >= e2
+                held := 2
+        lvl := has ? held : 0
     [lvl, prev, has]
 
 // Signed three-level Schmitt for measures whose raw value IS the deviation, so
 // the threshold and the direction are the same quantity — trend distance in ATR
 // units. Sign of the state equals the sign of the raw by construction, asserted
 // in the test suite rather than assumed.
+//
+// From one bar to the next it leaves a side before it takes the other, so a bar
+// that jumps straight across reads 0 first. After a gap there is no bar in
+// between to read 0 on: the first reading back takes its own side at once.
 sch(x, enter, exit, step) =>
     var int  st   = 0
     var int  held = 0
     var bool has  = false
     prev = held
     if step
+        gap = not has
         has := not na(x)
-        if not has
-            st := 0
-        else
-            if st == 0
-                st := x >= enter ? 1 : x <= -enter ? -1 : 0
-            else if st == 1 and x < exit
-                st := 0
-            else if st == -1 and x > -exit
-                st := 0
-            held := st
+        if has
+            left = held == 1 and x < exit or held == -1 and x > -exit
+            if left
+                held := 0
+            if held == 0 and (gap or not left)
+                held := x >= enter ? 1 : x <= -enter ? -1 : 0
+        st := has ? held : 0
     [st, prev, has]
 
 // Instantaneous, unsmoothed, no state. See the stability audit: for these
@@ -1223,13 +1229,14 @@ imp(z, e1, e2) =>
 // --- CONTEXT --- slow feeds; daily by nature, so not flicker-prone.
 [fdLvl, fdPrevL, fdHas] = mag(fundZ, FUND_ENTER, FUND_EXIT, FUND_XENTER, FUND_XEXIT, newCtx)
 [etLvl, etPrevL, etHas] = mag(etfZ, ETF_ENTER, ETF_EXIT, ETF_XENTER, ETF_XEXIT, newCtx)
-[lqLLvlRaw, lqLPrevL, lqLHas] = mag(liqLZ, LIQ_ENTER, LIQ_EXIT, LIQ_XENTER, LIQ_XEXIT, newCtx)
-[lqSLvlRaw, lqSPrevL, lqSHas] = mag(liqSZ, LIQ_ENTER, LIQ_EXIT, LIQ_XENTER, LIQ_XEXIT, newCtx)
 // Liquidation volume has a floor at zero, so only the upper tail is an event. A
 // below-average liquidation bar is not "unusually few liquidations", it is a
-// quiet market, and this panel has nothing to say about it.
-lqLLvl = not na(liqLZ) and liqLZ > 0 ? lqLLvlRaw : 0
-lqSLvl = not na(liqSZ) and liqSZ > 0 ? lqSLvlRaw : 0
+// quiet market, and this panel has nothing to say about it. The ladder is given
+// 0 there: |z| would hold a spike through a quiet bar and announce it again on
+// the next reading over the exit threshold.
+upper(z) => na(z) ? na : math.max(z, 0.0)
+[lqLLvl, lqLPrevL, lqLHas] = mag(upper(liqLZ), LIQ_ENTER, LIQ_EXIT, LIQ_XENTER, LIQ_XEXIT, newCtx)
+[lqSLvl, lqSPrevL, lqSHas] = mag(upper(liqSZ), LIQ_ENTER, LIQ_EXIT, LIQ_XENTER, LIQ_XEXIT, newCtx)
 
 // --- IMPULSE --- fired from the RAW z, deliberately: the point of an impulse is
 // that it is reported the moment it happens.
@@ -1319,7 +1326,7 @@ trendPhrase(st) =>
 // statWord / statWordD describe a TIMESTAMP-VERIFIED feed. The symbol returns
 // its own bar time, so the lag is measured and FRESH means fresh.
 statWord(s)  => s == 4 ? "FRESH" : s == 3 ? "1 BAR OLD" : s == 2 ? "STALE" : s == 1 ? "MISCONFIGURED" : "UNAVAILABLE"
-statWordD(s) => s == 4 ? "FRESH" : s == 3 ? "1D OLD" : s == 2 ? "STALE" : s == 1 ? "MISCONFIGURED" : "UNAVAILABLE"
+statWordD(s) => s == 4 ? "FRESH" : s == 3 ? "OLD" : s == 2 ? "STALE" : s == 1 ? "MISCONFIGURED" : "UNAVAILABLE"
 // adaptWord describes an input.source() adapter, which has no upstream timestamp
 // at all. The only observable is whether the number moved, so these words report
 // UPDATE ACTIVITY and deliberately never say "fresh". A live feed repeating a
@@ -1585,8 +1592,11 @@ pushEvent(txt) =>
     // this happily for three versions.
     array.set(evStat, dup ? 1 : 0, array.get(evStat, dup ? 1 : 0) + 1)
 
-// alert() is silent unless the user created an alert on the script, so firing
-// and recording together costs nothing and keeps the two lists identical.
+// ONE ALERT PER BAR, listing every event of that bar joined by " + ", as the plan
+// alerts do. Feed failures come first, because they say how far to trust the
+// rest; the others keep the fixed order they are fired in below. The event list
+// still gets one line per event. alert() is silent unless the user created an
+// alert on the script.
 //
 // AT THE CLOSE OF THE CHART BAR that first shows the new 4H bar. The 4H bar
 // itself is closed and cannot change, but what the script has been HANDED can:
@@ -1594,11 +1604,21 @@ pushEvent(txt) =>
 // another, and an alert sent on the first update would describe that half-arrived
 // state and never be corrected. At the close every feed has had the whole chart
 // bar to arrive, and the alert is built from the same final values the event list
-// keeps. alert.freq_once_per_bar_close also sends every call made on that last
-// update, where once-per-bar may send only the first of several.
-// The price is one chart bar of delay: minutes below 4H, four hours on a 4H chart.
+// keeps. The price is one chart bar of delay: minutes below 4H, four hours on a
+// 4H chart.
+// TO BE TESTED LIVE: what alert.freq_once_per_bar_close does with several calls on
+// a bar's last update is not documented, so nothing here relies on it.
+TS_DOWN = "data became STALE"
+TS_UP   = "data available again"
+AD_DOWN = "stopped updating (LIKELY STALE)"
+AD_UP   = "started updating again"
+barFail = array.new_string(0)
+barRest = array.new_string(0)
 fire(txt) =>
-    alert(txt, alert.freq_once_per_bar_close)
+    if str.contains(txt, TS_DOWN) or str.contains(txt, AD_DOWN)
+        array.push(barFail, txt)
+    else
+        array.push(barRest, txt)
     pushEvent(txt)
 
 // Feed status transitions. One call site each, unconditional, per-call-site var.
@@ -1621,10 +1641,6 @@ statusEvent(name, st, confirmed, down, up) =>
 // the first chart bar of the new 4H period. One 4H bar produces at most one
 // event of each kind.
 conf = newCtx and barstate.isconfirmed
-TS_DOWN = "data became STALE"
-TS_UP   = "data available again"
-AD_DOWN = "stopped updating (LIKELY STALE)"
-AD_UP   = "started updating again"
 seRef  = statusEvent("Reference", refStat, conf, TS_DOWN, TS_UP)
 seSpot = statusEvent("Spot", spotStat, conf, TS_DOWN, TS_UP)
 seOi   = statusEvent("Open interest", oiStat, conf, TS_DOWN, TS_UP)
@@ -1675,6 +1691,9 @@ if conf
         fire(seLl)
     if str.length(seLs) > 0
         fire(seLs)
+    barAll = array.concat(barFail, barRest)
+    if array.size(barAll) > 0
+        alert(array.join(barAll, " + "), alert.freq_once_per_bar_close)
 
 // The trackers are advanced AFTER the events that read them, so a transition is
 // compared against the state it actually came from — and only by a bar that has
@@ -2261,7 +2280,7 @@ val3(raw, p, z) =>
 // The compressed context line, for when a plan is on and the market is the
 // secondary subject. Same three states as the expanded rows, one line.
 ctxOneLine = kTrendWord + " · " + (volWhy != "" ? "vol n/a" : str.lower(kVolWord) + " vol") + " · OI " + str.lower(kPosWord)
-ctxAge     = ctxAgeTxt(ctxAgeMs)
+ctxAge     = ctxAgeTxt(ctxAgeMs) + (dailyLateTxt == "" ? "" : " · daily bar " + dailyLateTxt)
 healthWord = not coreOK or oiLooksNotional ? "DATA ISSUE" : coreNow ? "DATA OK" : "DATA DELAYED"
 qtyTxt     = na(qty) ? "n/a" : str.tostring(qty, "#.####") + " " + syminfo.basecurrency
 // Two renderings of one number. Decision gets the percentage, which is what a
@@ -2609,7 +2628,7 @@ if showTable and barstate.islast
         r += 1
         measRow(dash, r, "Same 4H bar", "spot " + (spotSync ? "yes" : "no") + " · open interest " + (oiSync ? "yes" : "no"), spotSync and oiSync ? "ALIGNED" : "TIME MISMATCH")
         r += 1
-        measRow(dash, r, "Daily 200MA", "1D on reference", dailyOK ? statWordD(dailyStat) : dailyWhy)
+        measRow(dash, r, "Daily 200MA", na(dT) ? "1D on reference" : "day of " + str.format_time(dT, "yyyy-MM-dd", "UTC") + " · " + (dailyLateTxt == "" ? "on time" : dailyLateTxt), dailyOK ? statWordD(dailyStat) : dailyWhy)
         r += 1
         wideRow(dash, r, "DATA HEALTH — external adapters (update activity only, no upstream timestamp)", cSubBg, szRef)
         r += 1
