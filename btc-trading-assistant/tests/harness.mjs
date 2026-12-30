@@ -266,7 +266,7 @@ export const readTable = (ctx) => {
 
 // ------------------------------------------------------------- reporting ----
 export const results = { pass: 0, fail: 0, failures: [], known: [] };
-let n = 0;
+let n = +(process.env.CHECK_OFFSET ?? 0); // run.mjs numbers the checks across its per-section processes
 export const check = (ok, msg) => {
   n += 1;
   if (ok) results.pass += 1;
