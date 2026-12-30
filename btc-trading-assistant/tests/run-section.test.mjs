@@ -48,12 +48,12 @@ export async function runnerChecks(sections) {
   const { groups, gate } = readCi(yml);
   const lists = groups.map((g) => execFileSync(process.execPath, [fileURLToPath(new URL('./run.mjs', import.meta.url)), g, '--list'], { encoding: 'utf8' }).trim().split('\n'));
   const wrong = sections.filter((s) => lists.flat().filter((x) => x === s).length !== 1);
-  check(groups.length === 2 && wrong.length === 0 && lists.flat().length === sections.length && lists.every((l) => l.length > 0),
+  check(groups.length === 3 && wrong.length === 0 && lists.flat().length === sections.length && lists.every((l) => l.length > 0),
     `CI runs each of the ${sections.length} sections in exactly one group (${lists.map((l) => l.length).join(' + ')}${wrong.length ? `; not once: ${wrong.join(', ')}` : ''})`);
   check(gate, 'the check named test runs whatever the groups did, and passes only when all of them, the collector included, succeeded');
   // The guard itself: a workflow that no longer does this must not pass it.
   const broken = [
-    ['a group commented out', /^( +)(- \{.*--group=2 \})$/m, '$1# $2', (c) => c.groups.length === 1],
+    ['a group commented out', /^( +)(- \{.*--group=2 \})$/m, '$1# $2', (c) => c.groups.length === 2],
     ['the collector commented out', /^( +)(- \{.*test:collector \})$/m, '$1# $2', (c) => !c.gate],
     ['the matrix command commented out', /^( +)(- run: \$\{\{ matrix\.run \}\})$/m, '$1# $2', (c) => !c.gate],
     ['the result test commented out', /^( +)(\[ "\$RESULT" = success \])$/m, '$1# $2', (c) => !c.gate],

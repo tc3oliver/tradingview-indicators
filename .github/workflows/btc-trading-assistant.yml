@@ -21,6 +21,7 @@ jobs:
         include:
           - { name: pine plan and panel, run: node tests/run.mjs --group=1 }
           - { name: pine market context, run: node tests/run.mjs --group=2 }
+          - { name: pine plan and alerts, run: node tests/run.mjs --group=3 }
           - { name: collector, run: npm run test:collector }
     defaults:
       run:

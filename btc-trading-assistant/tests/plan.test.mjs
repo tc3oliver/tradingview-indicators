@@ -677,35 +677,6 @@ export async function planAlertChecks() {
       check(last(forming, 'k_preStop') === 1 && planMsgs(forming).length === 0, 'intrabar: a forming bar trading back inside the stop does not re-arm it — only its close can');
     }
 
-    // A NON-STANDARD CHART. Its bars never traded at the prices they show, so nothing
-    // live is computed from them and no plan alert is sent. The same bars on a
-    // standard chart do both.
-    for (const dir of ['Long', 'Short']) for (const [stage, re, lastBar] of [['Planning', /Entry crossed/, [990, 1010, 980, 1005]], ['Active', /Stop crossed/, dir === 'Long' ? [1000, 1010, 940, 960] : [1000, 1060, 990, 1040]]]) {
-      const o = { dir, stage, entry: 1000, stop: dir === 'Long' ? 950 : 1050, alerts: true }, bars = [...flat(990, WARM, 5), lastBar];
-      const std = await go(bars, o), ns = await go(bars, { ...o, nonStd: true }), p = panel(ns);
-      check(planMsgs(std).length === 1 && re.test(planMsgs(std)[0]) && Number.isFinite(last(std, 't_pnlNet')), `${dir} ${stage}: on a standard chart the crossing alerts and live P&L is computed`);
-      check(planMsgs(ns).length === 0 && /ALERTS IDLE · none are sent on a non-standard chart/.test(p), `${dir} ${stage}, non-standard chart: no plan alert is sent, and the panel says so (${planMsgs(ns).length} sent)`);
-      check(/^Non-standard chart type/.test(p.split('\n')[1]) && ['t_pnlNet', 't_pnlGross', 't_liveR', 't_toStopR', 't_toTargetR', 't_toEntryR'].every((k) => !Number.isFinite(last(ns, k))) && !/NaN|(NET P&L|PRICE→ENTRY) \| [+-]/.test(p),
-        `${dir} ${stage}, non-standard chart: warned about, with no live P&L or distance`);
-      check(['t_qty', 't_actRisk', 't_bePx', 't_stop', 't_target'].every((k) => last(ns, k) === last(std, k)), `${dir} ${stage}, non-standard chart: size, risk and levels from the typed prices are unchanged`);
-    }
-
-    // ...and no quantity comes from a synthetic price: the market price as entry, or an
-    // ATR stop. Both levels typed is the one way to size there (checked above).
-    for (const dir of ['Long', 'Short']) for (const mode of ['Decision', 'Plan detail']) {
-      const typed = { dir, mode, entry: 1000, stop: dir === 'Long' ? 950 : 1050, alerts: true };
-      for (const [why, o, from] of [
-        ['ATR stop, typed entry', { ...typed, atr: true }, 'an ATR stop'],
-        ['market entry, typed stop', { ...typed, entry: 0 }, 'the market price'],
-        ['market entry, ATR stop', { ...typed, entry: 0, atr: true }, 'the market price or an ATR stop'],
-      ]) {
-        const ns = await go(flat(1000, WARM), { ...o, nonStd: true }), std = await go(flat(1000, WARM), o), p = panel(ns);
-        check(['t_qty', 't_actRisk', 't_bePx', 't_target'].every((k) => !Number.isFinite(last(ns, k))) && bser(ns, 'planFatal').at(-1) === 1 && !/^(SIZE|LOSS AT STOP) \|/m.test(p)
-          && p.includes(`nothing is sized from ${from}. Switch to a normal candle chart, or type both entry and stop.`) && last(std, 't_qty') > 0,
-          `${dir} ${mode}, non-standard chart, ${why}: not sized, with the reason and what to do; sized on a normal chart`);
-      }
-    }
-
     // HISTORY NEVER COUNTS. 30 historical bars cross the stop and the target
     // repeatedly; the counters stay at zero until realtime starts.
     const churn = [...flat(1000, WARM), ...Array.from({ length: 30 }, (_, i) => (i % 2 ? [1000, 1110, 990, 1000] : [1000, 1010, 940, 1000]))];
@@ -755,8 +726,48 @@ export async function planAlertChecks() {
     note('NOT VERIFIED OFFLINE: delivery by a server-side alert. See TRADINGVIEW-VALIDATION.md.');
   }
 
-  // Here rather than in planChecks, which is already the longest process.
-  // ====================================================== the plan screens ==
+  await settleV8();
+}
+
+// Its own section, like planDecisionChecks, to keep each process short: a run costs
+// more the later it comes in one.
+export async function planNonStdChecks() {
+  section('PLAN — a non-standard chart: nothing live, nothing sent, nothing sized from it');
+  {
+    // A NON-STANDARD CHART. Its bars never traded at the prices they show, so nothing
+    // live is computed from them and no plan alert is sent. The same bars on a
+    // standard chart do both.
+    for (const dir of ['Long', 'Short']) for (const [stage, re, lastBar] of [['Planning', /Entry crossed/, [990, 1010, 980, 1005]], ['Active', /Stop crossed/, dir === 'Long' ? [1000, 1010, 940, 960] : [1000, 1060, 990, 1040]]]) {
+      const o = { dir, stage, entry: 1000, stop: dir === 'Long' ? 950 : 1050, alerts: true }, bars = [...flat(990, WARM, 5), lastBar];
+      const std = await go(bars, o), ns = await go(bars, { ...o, nonStd: true }), p = panel(ns);
+      check(planMsgs(std).length === 1 && re.test(planMsgs(std)[0]) && Number.isFinite(last(std, 't_pnlNet')), `${dir} ${stage}: on a standard chart the crossing alerts and live P&L is computed`);
+      check(planMsgs(ns).length === 0 && /ALERTS IDLE · none are sent on a non-standard chart/.test(p), `${dir} ${stage}, non-standard chart: no plan alert is sent, and the panel says so (${planMsgs(ns).length} sent)`);
+      check(/^Non-standard chart type/.test(p.split('\n')[1]) && ['t_pnlNet', 't_pnlGross', 't_liveR', 't_toStopR', 't_toTargetR', 't_toEntryR'].every((k) => !Number.isFinite(last(ns, k))) && !/NaN|(NET P&L|PRICE→ENTRY) \| [+-]/.test(p),
+        `${dir} ${stage}, non-standard chart: warned about, with no live P&L or distance`);
+      check(['t_qty', 't_actRisk', 't_bePx', 't_stop', 't_target'].every((k) => last(ns, k) === last(std, k)), `${dir} ${stage}, non-standard chart: size, risk and levels from the typed prices are unchanged`);
+    }
+
+    // ...and no quantity comes from a synthetic price: the market price as entry, or an
+    // ATR stop. Both levels typed is the one way to size there (checked above).
+    for (const dir of ['Long', 'Short']) for (const mode of ['Decision', 'Plan detail']) {
+      const typed = { dir, mode, entry: 1000, stop: dir === 'Long' ? 950 : 1050, alerts: true };
+      for (const [why, o, from] of [
+        ['ATR stop, typed entry', { ...typed, atr: true }, 'an ATR stop'],
+        ['market entry, typed stop', { ...typed, entry: 0 }, 'the market price'],
+        ['market entry, ATR stop', { ...typed, entry: 0, atr: true }, 'the market price or an ATR stop'],
+      ]) {
+        const ns = await go(flat(1000, WARM), { ...o, nonStd: true }), std = await go(flat(1000, WARM), o), p = panel(ns);
+        check(['t_qty', 't_actRisk', 't_bePx', 't_target'].every((k) => !Number.isFinite(last(ns, k))) && bser(ns, 'planFatal').at(-1) === 1 && !/^(SIZE|LOSS AT STOP) \|/m.test(p)
+          && p.includes(`nothing is sized from ${from}. Switch to a normal candle chart, or type both entry and stop.`) && last(std, 't_qty') > 0,
+          `${dir} ${mode}, non-standard chart, ${why}: not sized, with the reason and what to do; sized on a normal chart`);
+      }
+    }
+  }
+  await settleV8();
+}
+
+// ====================================================== the plan screens ==
+export async function planDecisionChecks() {
   section('PLAN — the Decision screens: order, height and warnings');
   {
     // Labels in order. Hand-written bars carry no daily history, so the data
@@ -1076,6 +1087,11 @@ export async function planStepChecks() {
       const c = await go(bars, { ...tiny, mode }), p = panel(c);
       check(/^BELOW MINIMUM ORDER · .*the default step is 0\.0010* BTC · cannot be placed · if your exchange takes less, type it in Quantity step$/m.test(p) && !Number.isFinite(last(c, 't_qty')) && (mode === 'Plan detail' || !/^(SIZE|LOSS AT STOP) \|/m.test(p)),
         `step · equity 10, risk 0.05%, ${mode}: BELOW MINIMUM ORDER, no size and no loss, and 0.001 is called the default (${p.split('\n').find((l) => /^BELOW/.test(l)) ?? 'no warning'})`);
+    }
+    // Plan detail keeps the row and the risk asked for, and claims no loss and no budget used.
+    for (const [why, o, asked] of [['long', { ...tiny, eq: 10000, risk: 1, step: 1 }, 100], ['short', { ...tiny, dir: 'Short', stop: 49300, eq: 90, risk: 0.9 }, 1], ['size capped as well', { ...tiny, eq: 10000, risk: 1, step: 1, lev: 0.1 }, 100]]) {
+      const p = panel(await go(bars, { ...o, mode: 'Plan detail' })), row = p.split('\n').find((l) => l.startsWith('LOSS AT STOP |')) ?? '';
+      check(/^BELOW MINIMUM ORDER/m.test(p) && row === `LOSS AT STOP | no order can be placed  (asked $${asked}) | NO ORDER`, `step · below one step, ${why}, Plan detail: no order to lose on, and the risk asked for (${row})`);
     }
     const typed = panel(await go(bars, { ...tiny, step: 0.0001 })), eth = panel(await go(bars, { ...tiny, sym: { ticker: 'ETHUSDT.P', basecurrency: 'ETH', mincontract: 0.01 } }));
     check(/the smallest order is 0\.00010* BTC · cannot be placed$/m.test(typed) && /the smallest order is 0\.010* ETH \(TradingView, unconfirmed\) · cannot be placed$/m.test(eth), 'step · below a typed step, and below an unconfirmed one: each named for what it is');

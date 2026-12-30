@@ -2496,7 +2496,7 @@ if showTable and barstate.islast
             r += 1
             // Two money figures, two labels: what the INITIAL stop risks, and
             // what the stop is worth where it sits now.
-            measRow(dash, r, planActive ? "INITIAL RISK" : "LOSS AT STOP", usd(actRisk) + " est. = " + riskPctTxt + (planActive ? "  ·  at stop now " + susd(stopPnl) + " est." : "  (asked " + usd(riskBudget) + ")"), planActive ? (stopPnl >= 0 ? "GAIN LOCKED" : "") : capped ? "SIZE CAPPED" : "FULL BUDGET")
+            measRow(dash, r, planActive ? "INITIAL RISK" : "LOSS AT STOP", (qtyTooSmall ? "no order can be placed" : usd(actRisk) + " est. = " + riskPctTxt) + (planActive ? "  ·  at stop now " + susd(stopPnl) + " est." : "  (asked " + usd(riskBudget) + ")"), qtyTooSmall ? "NO ORDER" : planActive ? (stopPnl >= 0 ? "GAIN LOCKED" : "") : capped ? "SIZE CAPPED" : "FULL BUDGET")
             r += 1
             measRow(dash, r, "COST IF STOPPED", usd(costStop) + "  (" + costTxt + ")  ·  excl. funding", "GAP CAN LOSE MORE")
             r += 1

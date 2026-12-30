@@ -6,8 +6,7 @@ import { once } from 'node:events';
 // down (see settleV8 in plan.test.mjs). By then the section has reported, so the
 // parent waits this long and ends the process itself.
 export const EXIT_GRACE_MS = 60_000;
-// A section that never reports is ended after this long and fails. The slowest one
-// takes about 7 minutes on the CI runner.
+// A section that never reports is ended after this long and fails.
 export const SECTION_LIMIT_MS = 10 * 60_000;
 
 const complete = (m) => Number.isInteger(m?.pass) && Number.isInteger(m?.fail)
