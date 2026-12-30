@@ -220,7 +220,7 @@ export const fin = (a) => a.filter(Number.isFinite);
 // Bit order is fixed in tests/build-instrumented.mjs and mirrored here.
 export const BOOL_BITS = {
   tfOK: 1, oiObs: 2, partOK: 4, oiOK: 8, oiNotional: 16, changed: 32, newCtx: 64,
-  planOK: 128, capped: 256, planActive: 512, costOn: 1024, stdChart: 2048,
+  planOK: 128, capped: 256, planActive: 512, stdChart: 2048,
   qtyTooSmall: 4096, linearOK: 8192, planFatal: 16384, needStop: 32768, needFill: 65536,
 };
 export const bser = (ctx, name, len) =>
@@ -256,8 +256,12 @@ export const decode = (ctx) => {
 // raw cell grid always has 76 rows. Only the rows that were actually written are
 // returned — "how tall is the panel" is a question about those, not about the
 // declaration.
+//
+// The LAST table is the panel. The script deletes and redraws it on every update,
+// but offline an update of a forming bar rolls the handle back and leaves the
+// undone table in the list, so the first one is the panel as it was at the load.
 export const readTable = (ctx) => {
-  const t = ctx.plots?.__tables__?.data?.at(-1)?.value?.[0];
+  const t = ctx.plots?.__tables__?.data?.at(-1)?.value?.at(-1);
   if (!t?.cells) return [];
   return t.cells
     .map((row) => row.map((c) => c?.text ?? '').filter((x, i) => i === 0 || x !== '').join(' | '))
@@ -338,7 +342,8 @@ export function branchTypeLint(text) {
 // The offline runtime can undo a bar and run it again, but rolls `varip` back
 // like `var`. Here every name the SOURCE declares varip keeps its value, which is
 // the one difference Pine defines between them — so declaring one `var` instead
-// changes what these tests see. This models the documented rollback; it is not a
+// changes what these tests see. A `var` array is rolled back by its contents too,
+// which the runtime alone does not do. This models the documented rollback; it is not a
 // recording of TradingView.
 export const runLive = async (src, ticks, opts = {}) => {
   const source = opts.source ?? BASE;
@@ -359,14 +364,20 @@ export const runLive = async (src, ticks, opts = {}) => {
   const varip = [...source.matchAll(/^varip\s+[\w<>]+\s+(\w+)\s*=/gm)].map((m) => m[1]);
   const held = (c) => ['var', 'let'].flatMap((k) => Object.entries(c[k] ?? {}))
     .filter(([k]) => varip.some((n) => k === n || k.endsWith(`_${n}`))).map(([, s]) => s);
-  const ctx = await p.run(source);
-  if (varip.length !== held(ctx).length) throw new Error(`runLive: ${varip.length} varip names in the source, ${held(ctx).length} found in the runtime — fix the harness`);
-  const restore = p._restoreVarState.bind(p);
+  const snapshot = p._snapshotVarState.bind(p), restore = p._restoreVarState.bind(p);
+  p._snapshotVarState = (c) => {
+    const kept = held(c);
+    const arrays = Object.values(c.var ?? {}).filter((s) => !kept.includes(s)).map((s) => s.data?.at(-1)).filter((a) => Array.isArray(a?.array));
+    return Object.assign(snapshot(c), { arrays: arrays.map((a) => [a, a.array.slice()]) });
+  };
   p._restoreVarState = (c, snap) => {
     const keep = held(c).map((s) => [s, s.data.at(-1)]);
     restore(c, snap);
+    for (const [a, was] of snap?.arrays ?? []) a.array = was.slice();
     for (const [s, v] of keep) s.data[s.data.length - 1] = v;
   };
+  const ctx = await p.run(source);
+  if (varip.length !== held(ctx).length) throw new Error(`runLive: ${varip.length} varip names in the source, ${held(ctx).length} found in the runtime — fix the harness`);
   ctx.sent = []; // messages sent, by tick
   for (const { row, isnew = false, confirmed = false } of ticks) {
     const before = ctx.alerts.length;

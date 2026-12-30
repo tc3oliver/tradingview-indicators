@@ -20,7 +20,7 @@ indicator("BTC Trading Assistant", overlay = true, max_bars_back = 2500,
 // WHAT IT DOES NOT DO
 //
 // It does not generate entry or exit signals, and the panel says so on its last
-// row, every bar: DISCRETIONARY MODE · NO AUTO ENTRIES. That is not modesty.
+// row, every bar: NO VALIDATED ENTRY SIGNAL. That is not modesty.
 // Eight pre-registered studies in this repository looked for a directional edge
 // and none produced a tradable one — see research/EVIDENCE.md. The panel
 // refuses to print a direction because there is nothing validated to print.
@@ -158,9 +158,15 @@ TR_EXIT     = 0.2
 // screen is fewer inputs, not more `active =`.
 //
 // Everything else has a default that is either right or advanced. Entry follows
-// the market, the target is 2R, risk is a percentage of equity, costs are in,
-// and the position is not open yet. Each of those is overridable in a group
-// whose name says "Advanced", and nobody has to visit one to size a trade.
+// the market, the target is 2R, risk is a percentage of equity, and the position
+// is not open yet. What happens after you are in has its own group; the rest is
+// overridable in a group whose name says "Advanced", and nobody has to visit one
+// to size a trade.
+//
+// ONE FIELD, NOT A SWITCH AND A FIELD. Where 0 cannot be a real answer — an entry
+// price, a target price, a cash amount, a leverage — 0 means "use the default",
+// so there is no switch to forget. The ATR stop keeps its switch: it replaces a
+// price you typed, and that must never happen because a number was left behind.
 //
 // `active =` still greys out an input that cannot affect anything in the
 // current configuration, which is not cosmetic: an editable ATR multiple beside
@@ -179,6 +185,14 @@ dirIn  = input.string("Long", "Direction", options = ["Long", "Short"], group = 
 // type. The line drawn below is the only stop visual, and it is force_overlay.
 stopIn = input.float(0.0, "Stop price", minval = 0, group = G_PLAN, active = planOn, tooltip = "The price at which your trade idea is wrong. Type it here.\n\nNothing is sized until you set it. The tool will not guess your invalidation, because choosing it is the decision the rest of the arithmetic depends on.\n\nNot draggable: a dragged marker belongs to TradingView, not to this script, and cannot be kept on the chart's own price scale. The line the script draws is the one to trust.")
 
+G_POS = "Position — after you are in"
+// LIFECYCLE, in the words of the thing that happened rather than in the words
+// of the state machine. Internally this is still Planning / Active.
+posOpen        = input.bool(false, "Position opened", group = G_POS, active = planOn, tooltip = "Off while you are still planning: the panel shows what the position WOULD be, and how far price is from your entry.\n\nOn once you are in it: the panel switches to live R, estimated net P&L, and distance to your stop and target. It then needs what actually happened — the average price you filled at and the quantity you hold. Neither is taken from the plan: a planned size is not a position.\n\nWhile it is on, Stop price is your INITIAL stop and stays the yardstick for R. The ATR stop is a planning aid and is ignored.")
+fillIn         = input.float(0.0, "Actual fill price", minval = 0, group = G_POS, active = planOn and posOpen, tooltip = "Your average fill price, exactly as the exchange reports it. It is not rounded to the tick — an average of several fills rarely lands on one.")
+fillQtyIn      = input.float(0.0, "Actual quantity", minval = 0, group = G_POS, active = planOn and posOpen, tooltip = "The quantity you actually hold, in base units (BTC). Account equity, Risk %, Max exposure and ATR do not change it — once you are in, the size is a fact, not a calculation.")
+curStopIn      = input.float(0.0, "Current stop price (0 = initial stop)", minval = 0, group = G_POS, active = planOn and posOpen, tooltip = "Where your stop order sits NOW, if you have moved it. Leave 0 while it is still at Stop price.\n\nIt may be beyond your fill on the winning side — that is a trailed stop locking in a gain. Moving it changes what you stand to make or lose at the stop; it never changes 1R, which stays the distance from your fill to the initial stop.")
+
 G_ACCT = "Account"
 equity  = input.float(10000, "Account equity", minval = 1, group = G_ACCT, tooltip = "How much money the position size is calculated from. Usually set once and left alone.")
 riskPct = input.float(1.0, "Risk (%)", minval = 0.05, maxval = 10, step = 0.25, group = G_ACCT, tooltip = "How much of the account this trade loses if the stop is hit. 1% of a 10,000 account is 100.")
@@ -186,36 +200,26 @@ riskPct = input.float(1.0, "Risk (%)", minval = 0.05, maxval = 10, step = 0.25, 
 G_ADVP = "Advanced — plan"
 // ENTRY. Following the current price is what you want while you are still
 // deciding, so it is the default and it needs no control at all.
-useManualEntry = input.bool(false, "Use manual entry", group = G_ADVP, active = planOn, tooltip = "Off: the planned entry is the current price. On: it is the price below.")
-entryIn        = input.float(0.0, "  Manual entry price", minval = 0, group = G_ADVP, active = planOn and useManualEntry, tooltip = "Size, risk, cost, targets and break-even all update as you change it. Typed rather than dragged — see the note on Stop price.")
+entryIn    = input.float(0.0, "Manual entry price (0 = current price)", minval = 0, group = G_ADVP, active = planOn and not posOpen, tooltip = "0: the planned entry follows the current price. Any other value: that price, and size, risk, cost, targets and break-even are worked out from it. Only a typed entry can alert.\n\nTyped rather than dragged — see the note on Stop price.")
 // STOP. Deliberately NOT derived from ATR unless asked for: a stop the tool
 // chose reads as the tool deciding where your idea is wrong.
-useAtrStop     = input.bool(false, "Use ATR stop", group = G_ADVP, active = planOn, tooltip = "Off: your Stop price is used. On: the stop is placed a fixed multiple of chart ATR(14) from entry and the Stop price is ignored.\n\nA distance convention, not a prediction. Planning only: it moves with every bar, so it is ignored once Position opened is on, and it never triggers an alert.")
-atrMult        = input.float(1.5, "  ATR multiple", minval = 0.25, maxval = 10, step = 0.25, group = G_ADVP, active = planOn and useAtrStop)
+useAtrStop = input.bool(false, "Use ATR stop", group = G_ADVP, active = planOn and not posOpen, tooltip = "Off: your Stop price is used. On: the stop is placed a fixed multiple of chart ATR(14) from entry and the Stop price is ignored.\n\nA distance convention, not a prediction. Planning only: it moves with every bar, so it is ignored once Position opened is on, and it never triggers an alert.")
+atrMult    = input.float(1.5, "  ATR multiple", minval = 0.25, maxval = 10, step = 0.25, group = G_ADVP, active = planOn and not posOpen and useAtrStop)
 // TARGET. 2R by default, so the R ladder on the chart already answers "where
 // would I take it off" without anyone setting anything.
-useCustomTgt   = input.bool(false, "Use custom target", group = G_ADVP, active = planOn, tooltip = "Off: the target sits at a multiple of your risk. On: it is the price below.")
-tgtR           = input.float(2.0, "  Target (R)", minval = 0.25, maxval = 20, step = 0.25, group = G_ADVP, active = planOn and not useCustomTgt, tooltip = "In multiples of the distance from entry to stop. At 2R a winner pays twice what the stop costs.")
-tgtIn          = input.float(0.0, "  Custom target price", minval = 0, group = G_ADVP, active = planOn and useCustomTgt, tooltip = "Where you intend to close the trade in the green, as a price rather than a multiple of risk. It must be above entry for a long and below it for a short; on the wrong side the panel says so and no target is used. Typed rather than dragged — see the note on Stop price.")
-// LIFECYCLE, in the words of the thing that happened rather than in the words
-// of the state machine. Internally this is still Planning / Active.
-posOpen        = input.bool(false, "Position opened", group = G_ADVP, active = planOn, tooltip = "Off while you are still planning: the panel shows what the position WOULD be, and how far price is from your entry.\n\nOn once you are in it: the panel switches to live R, estimated net P&L, and distance to your stop and target. It then needs what actually happened — the average price you filled at and the quantity you hold. Neither is taken from the plan: a planned size is not a position.\n\nWhile it is on, Stop price is your INITIAL stop and stays the yardstick for R. The ATR stop is a planning aid and is ignored.")
-fillIn         = input.float(0.0, "  Actual fill price", minval = 0, group = G_ADVP, active = planOn and posOpen, tooltip = "Your average fill price, exactly as the exchange reports it. It is not rounded to the tick — an average of several fills rarely lands on one.")
-fillQtyIn      = input.float(0.0, "  Actual quantity", minval = 0, group = G_ADVP, active = planOn and posOpen, tooltip = "The quantity you actually hold, in base units (BTC). Account equity, Risk %, Max exposure and ATR do not change it — once you are in, the size is a fact, not a calculation.")
-curStopIn      = input.float(0.0, "  Current stop price (0 = initial stop)", minval = 0, group = G_ADVP, active = planOn and posOpen, tooltip = "Where your stop order sits NOW, if you have moved it. Leave 0 while it is still at Stop price.\n\nIt may be beyond your fill on the winning side — that is a trailed stop locking in a gain. Moving it changes what you stand to make or lose at the stop; it never changes 1R, which stays the distance from your fill to the initial stop.")
+tgtIn      = input.float(0.0, "Custom target price (0 = use Target R)", minval = 0, group = G_ADVP, active = planOn, tooltip = "0: the target sits at the multiple of your risk below. Any other value: where you intend to close the trade in the green, as a price. It must be above entry for a long and below it for a short; on the wrong side the panel says so and no target is used. Typed rather than dragged — see the note on Stop price.")
+tgtR       = input.float(2.0, "Target (R)", minval = 0.25, maxval = 20, step = 0.25, group = G_ADVP, active = planOn and tgtIn <= 0, tooltip = "In multiples of the distance from entry to stop. At 2R a winner pays twice what the stop costs.")
 
 G_ADVR = "Advanced — risk"
-useFixedCash = input.bool(false, "Use fixed cash risk", group = G_ADVR, active = planOn, tooltip = "Off: risk is a percentage of account equity. On: it is the flat amount below, whatever the account is worth.")
-riskCash     = input.float(100, "  Fixed risk amount ($)", minval = 1, group = G_ADVR, active = planOn and useFixedCash)
+riskCash     = input.float(0.0, "Fixed cash risk ($, 0 = use Risk %)", minval = 0, group = G_ADVR, active = planOn, tooltip = "0: risk is Risk (%) of account equity. Any other value: this flat amount, whatever the account is worth.")
 maxLev       = input.float(1.0, "Max exposure (x equity)", minval = 0.1, maxval = 10, step = 0.5, group = G_ADVR, active = planOn, tooltip = "Caps position notional. When the stop is very tight, an uncapped size would demand leverage; the cap keeps the size inside what you actually allow. When it binds, the panel says SIZE CAPPED and shows the risk you are ACTUALLY taking beside the one you asked for.")
 qtyStepIn    = input.float(0.0, "Quantity step (0 = from the exchange)", minval = 0, group = G_ADVR, active = planOn, tooltip = "The smallest quantity increment you can order. A planned size is rounded DOWN to it, and a size below one step is reported as not orderable.\n\n0 uses what TradingView reports for this symbol. If it reports nothing the panel says STEP UNKNOWN and the size is left unrounded — type your exchange's step here (0.001 on Binance BTCUSDT perpetual at the time of writing).")
 // LEVERAGE IS OPTIONAL AND OFF. Sizing never needs it: the size comes from the
-// risk budget and the stop. Switched on, it answers two questions and no more —
+// risk budget and the stop. Filled in, it answers two questions and no more —
 // how much margin the position ties up, and whether the stop sits beyond the
 // price at which the exchange would close the position first.
-useLev       = input.bool(false, "Show margin and estimated liquidation", group = G_ADVR, active = planOn, tooltip = "Off by default; nothing else depends on it.\n\nOn: the panel shows the margin the position needs at the leverage below and an ESTIMATED liquidation price for an ISOLATED-margin LINEAR contract, and warns when your stop is at or beyond it — a stop the exchange never reaches is not a stop.\n\nlong  = entry x (1 - 1/leverage) / (1 - maintenance rate)\nshort = entry x (1 + 1/leverage) / (1 + maintenance rate)\n\nAn estimate. It ignores fees, funding, the maintenance amount of higher position tiers, margin added later and cross margin, and exchanges liquidate on the mark price rather than the last price. Read your exchange's own figure before relying on it.")
-levIn        = input.float(5.0, "  Position leverage (x)", minval = 1, maxval = 125, step = 1, group = G_ADVR, active = planOn and useLev)
-mmrIn        = input.float(0.4, "  Maintenance margin rate (%)", minval = 0, maxval = 50, step = 0.05, group = G_ADVR, active = planOn and useLev, tooltip = "Your exchange's maintenance margin rate for this position size. 0.4% is Binance's lowest BTCUSDT perpetual tier at the time of writing; larger positions sit in higher tiers.")
+levIn        = input.float(0.0, "Position leverage (x, 0 = not shown)", minval = 0, maxval = 125, step = 1, group = G_ADVR, active = planOn, tooltip = "0 by default; the size never depends on it.\n\nAny other value: the panel shows the margin the position needs at this leverage and an ESTIMATED liquidation price for an ISOLATED-margin LINEAR contract, and warns when your stop is at or beyond it — a stop the exchange never reaches is not a stop.\n\nlong  = entry x (1 - 1/leverage) / (1 - maintenance rate)\nshort = entry x (1 + 1/leverage) / (1 + maintenance rate)\n\nAn estimate. It ignores fees, funding, the maintenance amount of higher position tiers, margin added later and cross margin, and exchanges liquidate on the mark price rather than the last price. Read your exchange's own figure before relying on it.")
+mmrIn        = input.float(0.4, "  Maintenance margin rate (%)", minval = 0, maxval = 50, step = 0.05, group = G_ADVR, active = planOn and levIn > 0, tooltip = "Your exchange's maintenance margin rate for this position size. 0.4% is Binance's lowest BTCUSDT perpetual tier at the time of writing; larger positions sit in higher tiers.")
 
 G_COST = "Advanced — costs"
 // COSTS ARE YOURS, NOT BINANCE'S. This is not a live fee lookup and does not
@@ -223,9 +227,12 @@ G_COST = "Advanced — costs"
 // the slippage you expect on ONE side. The defaults are a round 5 bp — close to
 // a USDⓈ-M taker commission with nothing allowed for slippage — and they are a
 // starting point, not a measurement of your execution.
-useCost = input.bool(true, "Include costs in position sizing", group = G_COST, tooltip = "This switch changes the SIZE and nothing else.\n\nOn: the risk budget covers the stop loss AND the cost of getting in and out, so being stopped out costs about what you said you would risk. Off: the size is computed from the stop distance alone.\n\nEither way the two rates below are charged in every money figure — net P&L, break-even, the estimated result at the stop and at the target. Switching this off does not make trading free; set the rates to 0 if you really want gross numbers.\n\nFunding is NOT included anywhere: it depends on how long you hold and on a rate that changes every interval.")
-entryBp = input.float(5.0, "  Entry cost (bp)", minval = 0, maxval = 200, step = 0.5, group = G_COST, tooltip = "Commission + expected slippage for the ENTRY side, in basis points of notional. 1 bp = 0.01%.")
-exitBp  = input.float(5.0, "  Exit cost (bp)",  minval = 0, maxval = 200, step = 0.5, group = G_COST, tooltip = "Same, for the EXIT side. Applied at whatever price you exit at — the stop, the target, or the current price.")
+//
+// ALWAYS IN THE SIZE. The risk budget covers the stop loss AND the cost of getting
+// in and out, so being stopped out costs about what you said you would risk. For a
+// gross size, set both rates to 0.
+entryBp = input.float(5.0, "Entry cost (bp)", minval = 0, maxval = 200, step = 0.5, group = G_COST, tooltip = "Commission + expected slippage for the ENTRY side, in basis points of notional. 1 bp = 0.01%.\n\nBoth cost rates are part of the position size and of every money figure. Funding is NOT included anywhere: it depends on how long you hold and on a rate that changes every interval.")
+exitBp  = input.float(5.0, "Exit cost (bp)", minval = 0, maxval = 200, step = 0.5, group = G_COST, tooltip = "Same, for the EXIT side. Applied at whatever price you exit at — the stop, the target, or the current price.")
 
 G_UI = "Display"
 showTable = input.bool(true, "Dashboard", group = G_UI)
@@ -236,9 +243,7 @@ showTable = input.bool(true, "Dashboard", group = G_UI)
 dispMode  = input.string("Decision", "Detail level", options = ["Decision", "Detailed", "Debug"], group = G_UI, tooltip = "Decision: the market in three lines and your trade plan. No z-scores, no percentiles, no research vocabulary.\n\nDetailed: every measure with its raw value, percentile and σ, every feed's freshness, and the event list.\n\nDebug: Detailed plus sample counts, exact σ, status codes and internal state codes.")
 panelSize = input.string("Normal", "Panel size", options = ["Compact", "Normal", "Large"], group = G_UI)
 tblPos    = input.string("Middle right", "Position", options = ["Middle right", "Bottom right", "Top right", "Middle left", "Bottom left", "Top left"], group = G_UI, tooltip = "Middle right by default, arrived at by trying the other two on a real chart. The TOP of the chart carries the symbol and OHLC header, which covers a panel placed in either top corner. The right side carries the price scale, whose current-price label follows price and can cross a panel at any height.\n\nMiddle right avoids the header, which is fixed, and accepts the label, which is not: no position on this chart is collision-free, and one that moves is easier to live with than one that is always wrong.")
-showViz   = input.bool(true, "Draw the plan on the chart", group = G_UI, active = planOn)
-showR     = input.bool(true, "  1R / 2R / 3R reference lines", group = G_UI, active = planOn and showViz)
-showBE    = input.bool(true, "  Break-even line", group = G_UI, active = planOn and showViz)
+drawMode  = input.string("Full", "Draw the plan on the chart", options = ["Off", "Entry, stop, target", "Full"], group = G_UI, active = planOn, tooltip = "Entry, stop, target: those three lines and the risk and reward zones.\n\nFull: also break-even and the 1R / 2R / 3R reference lines.")
 showMa    = input.bool(false, "Daily 200MA", group = G_UI, tooltip = "Off by default. The MARKET row already states where price sits relative to it.")
 
 G_ALERT = "Plan alerts"
@@ -1545,15 +1550,18 @@ planActive = planOn and posOpen
 // Written out rather than left to math.round_to_mintick() so it is observable
 // offline: the test runtime returns na from that built-in. An instrument that
 // reports no tick size is left unrounded — a missing tick is not a reason to
-// invent one. The 1e-9 absorbs binary noise, so a price already on the tick is
-// never pushed a whole tick further.
+// invent one. A price already on the tick must never be pushed a whole tick
+// further by binary noise, and that noise grows with the number being floored:
+// at 200,000 on a 0.01 tick p / mtick is 2e7, where one unit in the last place is
+// already 4e-9. So the allowance is relative to p / mtick, plus a small constant.
+TICK_REL = 1e-14
 mtick = syminfo.mintick
 tickOK = not na(mtick) and mtick > 0
 // Half a tick goes up, always. p / mtick lands a hair under .5 as often as on it
 // (57999.95 / 0.1 is 579999.4999…), so the same nudge as below is applied.
-rt(p)   => na(p) or not tickOK ? p : math.floor(p / mtick + 0.5 + 1e-9) * mtick
-rtDn(p) => na(p) or not tickOK ? p : math.floor(p / mtick + 1e-9) * mtick
-rtUp(p) => na(p) or not tickOK ? p : math.ceil(p / mtick - 1e-9) * mtick
+rt(p)   => na(p) or not tickOK ? p : math.floor(p / mtick * (1 + TICK_REL) + 0.5 + 1e-9) * mtick
+rtDn(p) => na(p) or not tickOK ? p : math.floor(p / mtick * (1 + TICK_REL) + 1e-9) * mtick
+rtUp(p) => na(p) or not tickOK ? p : math.ceil(p / mtick * (1 - TICK_REL) - 1e-9) * mtick
 // A stop is rounded to the side that is WORSE for the position — down for a
 // long, up for a short — so rounding can only overstate the risk, never hide it.
 rtStop(p) => isLong ? rtDn(p) : rtUp(p)
@@ -1564,7 +1572,7 @@ posPx(p) => na(p) or p <= 0 ? na : p
 // ACTIVE: it is the average price you actually filled at, used exactly as
 // typed — an average of several fills is not on the tick and rounding it would
 // move every R and every dollar on the panel.
-entryLive = not posOpen and not useManualEntry
+entryLive = not posOpen and entryIn <= 0
 entryPx   = posOpen ? posPx(fillIn) : rt(posPx(entryLive ? close : entryIn))
 
 // STOP. Manual, and never quietly derived: an ATR stop chosen for you would read
@@ -1573,7 +1581,9 @@ entryPx   = posOpen ? posPx(fillIn) : rt(posPx(entryLive ? close : entryIn))
 // position whose 1R changed every bar would have no R at all. Once the position
 // is open, stopPx is the INITIAL stop you typed and it defines R for good.
 atrStopOn = useAtrStop and not posOpen
-autoStop  = na(entryPx) ? na : entryPx - dirS * atrMult * patr
+// An ATR of zero, or none yet, is no distance: no stop, rather than one at entry.
+atrOK     = patr > 0
+autoStop  = na(entryPx) or not atrOK ? na : entryPx - dirS * atrMult * patr
 stopPx    = rtStop(posPx(atrStopOn ? autoStop : stopIn))
 
 // --- blocking conditions, each with something the user can actually do -------
@@ -1606,13 +1616,7 @@ stopMoved = planOK and stopNow != stopPx
 // --- the cost model ----------------------------------------------------------
 // Costs are per-side, in basis points of the notional traded at that side's
 // price, so the exit cost at a stop and the exit cost at a target are different
-// numbers — as they are in reality.
-//
-// THE SWITCH CHANGES THE SIZE AND NOTHING ELSE. Every money figure — the result
-// at the stop, at the target, at the current price, and break-even — charges
-// the two rates whatever the switch says. It used to zero them everywhere, so
-// "net P&L" with the switch off was the gross number under a net label.
-costOn = useCost
+// numbers — as they are in reality. They are in the size and in every money figure.
 eRate  = entryBp / 10000.0
 xRate  = exitBp / 10000.0
 
@@ -1622,10 +1626,8 @@ costEntryU = planOK ? entryPx * eRate : na           // per unit, entry side
 costStopU  = planOK ? stopPx * xRate : na            // per unit, exit at the stop
 // What ONE unit loses if the stop fills at its price, costs included.
 lossPerUnit = planOK ? stopDist + costEntryU + costStopU : na
-// What sizing divides the budget by: the same, or the bare distance.
-riskPerUnit = planOK ? (costOn ? lossPerUnit : stopDist) : na
 
-riskBudget = useFixedCash ? riskCash : equity * riskPct / 100.0
+riskBudget = riskCash > 0 ? riskCash : equity * riskPct / 100.0
 
 // --- quantity ----------------------------------------------------------------
 // The exchange takes orders in steps. TradingView reports one number for it and
@@ -1635,7 +1637,7 @@ minQty    = syminfo.mincontract
 qtyStep   = qtyStepIn > 0 ? qtyStepIn : (na(minQty) or minQty <= 0 ? na : minQty)
 stepKnown = not na(qtyStep)
 
-qtyRaw = planOK ? riskBudget / riskPerUnit : na
+qtyRaw = planOK ? riskBudget / lossPerUnit : na
 qtyCap = planOK ? maxLev * equity / entryPx : na
 // The size the budget asks for, before the exchange's step is applied.
 qtyIdeal = planOK ? math.min(qtyRaw, qtyCap) : na
@@ -1685,12 +1687,12 @@ r1 = planOK ? posPx(rt(entryPx + dirS * stopDist)) : na
 r2 = planOK ? posPx(rt(entryPx + dirS * 2 * stopDist)) : na
 r3 = planOK ? posPx(rt(entryPx + dirS * 3 * stopDist)) : na
 
-tgtPx   = planOK ? posPx(rt(useCustomTgt ? tgtIn : entryPx + dirS * tgtR * stopDist)) : na
+tgtPx   = planOK ? posPx(rt(tgtIn > 0 ? tgtIn : entryPx + dirS * tgtR * stopDist)) : na
 // A target on the wrong side of entry is the same error as a stop on the wrong
 // side: withheld, not flipped — and SAID, because a target that silently
 // disappears looks like a target that was never typed.
 tgtOK    = planOK and not na(tgtPx) and (isLong ? tgtPx > entryPx : tgtPx < entryPx)
-tgtWrong = planOK and useCustomTgt and tgtIn > 0 and not tgtOK
+tgtWrong = planOK and tgtIn > 0 and not tgtOK
 tgtGrossR = tgtOK and stopDist > 0 ? math.abs(tgtPx - entryPx) / stopDist : na
 costTgtU  = tgtOK ? costEntryU + tgtPx * xRate : na
 tgtNetR   = tgtOK and stopDist > 0 ? tgtGrossR - costTgtU / stopDist : na
@@ -1699,9 +1701,13 @@ tgtPnlNet = tgtOK ? qty * (math.abs(tgtPx - entryPx) - costTgtU) : na
 // --- live tracking, mechanical -----------------------------------------------
 // Everything below is (current price - entry) expressed several ways. None of it
 // is a judgement about the trade.
-liveR        = planOK ? dirS * (close - entryPx) / stopDist : na
-livePnlGross = planOK ? qty * dirS * (close - entryPx) : na
-costNowU     = planOK ? costEntryU + close * xRate : na
+//
+// NOT ON A NON-STANDARD CHART. Its close is synthetic, so a P&L or a distance
+// measured from it would be wrong while looking exact. na here withholds them all.
+livePx       = stdChart ? close : na
+liveR        = planOK ? dirS * (livePx - entryPx) / stopDist : na
+livePnlGross = planOK ? qty * dirS * (livePx - entryPx) : na
+costNowU     = planOK ? costEntryU + livePx * xRate : na
 livePnlNet   = planOK ? livePnlGross - qty * costNowU : na
 // WHAT THE CURRENT STOP IS WORTH: estimated net P&L if it fills at its price.
 // Negative while the stop is on the losing side of the fill, positive once it
@@ -1710,15 +1716,15 @@ stopPnl      = planOK ? qty * (dirS * (stopNow - entryPx) - costEntryU - stopNow
 // SIGNED, in R, measured to the CURRENT stop. Positive: that far to go. Zero or
 // negative: price is at or through the stop, by that much. The absolute value
 // this replaced made a position 0.5R THROUGH its stop read as 0.5R away from it.
-toStopR      = planOK and stopDist > 0 ? dirS * (close - stopNow) / stopDist : na
-toTargetR    = tgtOK and stopDist > 0 ? dirS * (tgtPx - close) / stopDist : na
+toStopR      = planOK and stopDist > 0 ? dirS * (livePx - stopNow) / stopDist : na
+toTargetR    = tgtOK and stopDist > 0 ? dirS * (tgtPx - livePx) / stopDist : na
 pastStop     = planOK and toStopR <= 0
 // PLANNING: how far the market still is from where you said you would enter.
 // Signed as a raw price difference, so it makes no claim about which way is
 // favourable — that depends on your direction and you already know it.
-toEntryUsd = planOK ? close - entryPx : na
-toEntryR   = planOK and stopDist > 0 ? (close - entryPx) / stopDist : na
-toEntryPct = planOK and entryPx > 0 ? (close - entryPx) / entryPx * 100.0 : na
+toEntryUsd = planOK ? livePx - entryPx : na
+toEntryR   = planOK and stopDist > 0 ? (livePx - entryPx) / stopDist : na
+toEntryPct = planOK and entryPx > 0 ? (livePx - entryPx) / entryPx * 100.0 : na
 
 // --- margin and liquidation, optional ----------------------------------------
 // ISOLATED margin on a LINEAR contract, which is what section 18 already
@@ -1735,10 +1741,14 @@ toEntryPct = planOK and entryPx > 0 ? (close - entryPx) / entryPx * 100.0 : na
 // Each of those moves the real figure, mostly closer to entry for a large
 // position. It is an estimate for one question — is the stop reachable — and
 // the panel labels it as one.
-levOn   = planOK and useLev
+levOn   = planOK and levIn > 0
 mmr     = mmrIn / 100.0
+// The margin posted, 1/L of the notional, must exceed the maintenance requirement,
+// or the position is liquidated as it opens. The formula still returns a number
+// there, on the wrong side of entry; it is not a liquidation price.
+levBad  = levOn and levIn * mmr >= 1.0 - 1e-9
 margin  = levOn ? notional / levIn : na
-liqPx   = levOn ? posPx(isLong ? entryPx * (1.0 - 1.0 / levIn) / (1.0 - mmr) : entryPx * (1.0 + 1.0 / levIn) / (1.0 + mmr)) : na
+liqPx   = levOn and not levBad ? posPx(isLong ? entryPx * (1.0 - 1.0 / levIn) / (1.0 - mmr) : entryPx * (1.0 + 1.0 / levIn) / (1.0 + mmr)) : na
 // A stop at or beyond the liquidation price is never reached.
 liqWarn = levOn and not na(liqPx) and (isLong ? stopNow <= liqPx : stopNow >= liqPx)
 
@@ -1776,8 +1786,10 @@ liqWarn = levOn and not na(liqPx) and (isLong ? stopNow <= liqPx : stopNow >= li
 //     anyone was watching, and a wick from then is not news. A bar that opens
 //     later is judged on its whole range, gaps included.
 //
-// alStat: [0] messages sent, [1] crossings suppressed by the once-per-level latch.
-var array<int> alStat = array.new_int(2, 0)
+// alStat: [0] messages sent, [1] bars on which a level already sent was crossed
+// again. varip, like the latches: a `var` count is rolled back with the update that
+// made it, so a message sent intrabar was missing from the total.
+varip array<int> alStat = array.new_int(2, 0)
 
 // Read at ONE site so the offline suite can stand in a realtime stream.
 alRT       = barstate.isrealtime
@@ -1792,9 +1804,10 @@ stgTxt  = planActive ? "ACTIVE" : "PLANNING"
 alHead  = AL_HEAD + stgTxt + " · " + dirTxt + " · "
 
 // PLANNING watches the entry you have not taken yet — the manual one only.
-// ACTIVE watches the exits.
-alPlanning = alertsOn and planOK and not planActive and not entryLive
-alLive     = alertsOn and planOK and planActive
+// ACTIVE watches the exits. Neither runs on a non-standard chart, whose bars never
+// traded at the prices they show.
+alPlanning = alertsOn and planOK and stdChart and not planActive and not entryLive
+alLive     = alertsOn and planOK and stdChart and planActive
 
 // THE LOAD. On loading, the script runs once over every bar it can see, the
 // forming one included, and that run counts as history. So the last historical run
@@ -1856,11 +1869,11 @@ varip bool preR1   = false
 varip bool preR2   = false
 varip bool preR3   = false
 if alLoad
-    preStop := planOK and planActive and advPast(stopNow, close)
-    preTgt  := planOK and planActive and tgtOK and favPast(tgtPx, close)
-    preR1   := planOK and planActive and favPast(r1, close)
-    preR2   := planOK and planActive and favPast(r2, close)
-    preR3   := planOK and planActive and favPast(r3, close)
+    preStop := planOK and planActive and advPast(stopNow, livePx)
+    preTgt  := planOK and planActive and tgtOK and favPast(tgtPx, livePx)
+    preR1   := planOK and planActive and favPast(r1, livePx)
+    preR2   := planOK and planActive and favPast(r2, livePx)
+    preR3   := planOK and planActive and favPast(r3, livePx)
 
 // ONCE-PER-LEVEL LATCHES. varip, because on a realtime bar the script runs on
 // every tick and `var` is rolled back before each one: a `var` latch set on tick
@@ -1922,7 +1935,8 @@ if alNew
     sentR1    := sentR1 or newR1
     sentR2    := sentR2 or newR2
     sentR3    := sentR3 or newR3
-if alDup > 0
+// Once per bar, at its close: every update of a bar sees the same crossing again.
+if alDup > 0 and barstate.isconfirmed
     array.set(alStat, 1, array.get(alStat, 1) + alDup)
 
 // RE-ARM. "Through at load" must not mean "silent for ever": a position loaded
@@ -2056,7 +2070,8 @@ barMs = chartSec * 1000
 lineL = time
 boxL  = time
 boxR  = time + PLAN_BARS * barMs
-vizOn = showViz and planOK
+vizOn   = drawMode != "Off" and planOK
+vizFull = vizOn and drawMode == "Full"
 
 // VERTICAL SEMANTICS, WRITTEN OUT PER DIRECTION. math.max/math.min over the same
 // two prices produces identical numbers and is shorter, which is exactly the
@@ -2086,13 +2101,13 @@ if barstate.islast
     lnEntry := lvlLine(lnEntry, lineL, vizOn ? entryPx : na, cEntry, line.style_solid, 2)
     lnStop  := lvlLine(lnStop,  lineL, vizOn ? stopNow : na, cStop,  line.style_solid, 2)
     lnTgt   := lvlLine(lnTgt,   lineL, vizOn and tgtOK ? tgtPx : na, cTgt, line.style_solid, 2)
-    lnBE    := lvlLine(lnBE,    lineL, vizOn and showBE ? rt(bePx) : na, cBE, line.style_dotted, 1)
+    lnBE    := lvlLine(lnBE,    lineL, vizFull ? rt(bePx) : na, cBE, line.style_dotted, 1)
     // The R ladder is REFERENCE, so it is thin and dashed and never competes with
     // the three levels that are actually part of the plan. The selected target is
     // the emphasised one, and it is drawn separately above.
-    lnR1 := lvlLine(lnR1, lineL, vizOn and showR ? r1 : na, color.new(cRef, 45), line.style_dashed, 1)
-    lnR2 := lvlLine(lnR2, lineL, vizOn and showR ? r2 : na, color.new(cRef, 55), line.style_dashed, 1)
-    lnR3 := lvlLine(lnR3, lineL, vizOn and showR ? r3 : na, color.new(cRef, 65), line.style_dashed, 1)
+    lnR1 := lvlLine(lnR1, lineL, vizFull ? r1 : na, color.new(cRef, 45), line.style_dashed, 1)
+    lnR2 := lvlLine(lnR2, lineL, vizFull ? r2 : na, color.new(cRef, 55), line.style_dashed, 1)
+    lnR3 := lvlLine(lnR3, lineL, vizFull ? r3 : na, color.new(cRef, 65), line.style_dashed, 1)
 
     // Risk zone: entry to stop. Reward zone: entry to the selected target. Two
     // faint boxes over a finite span of future bars, so the shape of the trade is
@@ -2179,7 +2194,8 @@ val3(raw, p, z) =>
 // secondary subject. Same three states as the expanded rows, one line.
 ctxOneLine = kTrendWord + " · " + (na(volPct) ? "vol n/a" : str.lower(kVolWord) + " vol") + " · OI " + str.lower(kPosWord)
 ctxAge     = ctxAgeTxt(ctxAgeMs)
-healthWord = not coreOK or oiLooksNotional ? "DATA ISSUE" : "DATA OK"
+dataBad    = not coreOK or oiLooksNotional
+healthWord = dataBad ? "DATA ISSUE" : "DATA OK"
 // Eight decimals, not four: a quantity printed shorter than the exchange's step
 // is a rounded quantity, and rounding can go UP past what was sized.
 qtyFmt(q)  => na(q) ? "n/a" : str.tostring(q, "#.########") + " " + syminfo.basecurrency
@@ -2187,19 +2203,20 @@ qtyTxt     = qtyTooSmall ? "cannot be ordered" : qtyFmt(qty)
 stepTxt    = planActive ? "actual" : not stepKnown ? "STEP UNKNOWN · unrounded" : ""
 // One sentence, said wherever a loss at the stop is quoted. It replaces the
 // words "max loss": a stop is an order, and an order can fill worse than its price.
-STOP_CAVEAT = "if the stop fills at its price · a gap or slippage loses more"
+STOP_CAVEAT = "if filled at the stop · a gap or slippage loses more"
 tooSmallTxt = "BELOW MINIMUM ORDER · this risk sizes to " + qtyFmt(qtyIdeal) + ", the smallest order is " + qtyFmt(qtyStep) + " · cannot be placed"
 tgtWrongTxt = "wrong side · must be " + (isLong ? "above" : "below") + " entry for a " + (isLong ? "long" : "short")
-alertNote   = (alIntrabar ? "intrabar" : "bar close") + " · recreate the alert after ANY change here"
-preTxt      = preStop ? "Price was already through the stop when this loaded — no alert was sent. It re-arms when a bar closes back inside the stop." : preTgt ? "Price was already through the target when this loaded — no alert was sent. It re-arms when a bar closes back inside the target." : ""
+alertTxt    = not alertsOn ? "" : alPlanning or alLive ? "ALERTS ON · " + (alIntrabar ? "intrabar" : "bar close") + " · recreate the alert after ANY change here" : "ALERTS IDLE · " + (not planOK ? "the plan is not complete" : not stdChart ? "none are sent on a non-standard chart" : "a market-following entry is never alerted")
+preTxt      = preStop ? "Price was already through the stop when this loaded — no alert was sent. It re-arms when a bar closes back inside the stop." : ""
 toStopTxt   = na(toStopR) ? "n/a" : toStopR > 0 ? rAbs(toStopR) : "THROUGH by " + rAbs(-toStopR)
 toTgtTxt    = na(toTargetR) ? "n/a" : toTargetR > 0 ? rAbs(toTargetR) : "REACHED · " + rAbs(-toTargetR) + " past"
-liqTxt      = na(liqPx) ? "none above zero" : px(liqPx)
+levBadTxt   = "INCOMPATIBLE: " + str.tostring(levIn, "#.##") + "x posts " + str.tostring(100.0 / levIn, "#.##") + "% margin, maintenance needs " + str.tostring(mmrIn, "#.##") + "%"
+liqTxt      = levBad ? "not shown · " + levBadTxt : na(liqPx) ? "none above zero" : px(liqPx)
 // Two renderings of one number. Decision gets the percentage, which is what a
 // reader compares against their own tolerance; the ATR multiple is a research
 // unit and belongs with the rest of them in Detailed.
 stopPctOnly = na(stopDist) or na(entryPx) or entryPx <= 0 ? "" : str.tostring(stopDist / entryPx * 100, "#.##") + "%"
-stopPctTxt = na(stopDist) or na(entryPx) or entryPx <= 0 ? "" : stopPctOnly + " · " + str.tostring(stopDist / patr, "#.##") + " ATR"
+stopPctTxt = na(stopDist) or na(entryPx) or entryPx <= 0 ? "" : stopPctOnly + " · " + (atrOK ? str.tostring(stopDist / patr, "#.##") + " ATR" : "ATR n/a")
 riskPctOnly = na(actRisk) or equity <= 0 ? "" : str.tostring(actRisk / equity * 100, "#.##") + "%"
 riskPctTxt = na(actRisk) or equity <= 0 ? "" : riskPctOnly + " · " + rAbs(riskR)
 tgtRTxt    = not tgtOK ? "" : "Gross " + rAbs(tgtGrossR) + " · Net " + rAbs(tgtNetR)
@@ -2208,13 +2225,13 @@ tgtRTxt    = not tgtOK ? "" : "Gross " + rAbs(tgtGrossR) + " · Net " + rAbs(tgt
 // rounds away, the number when it does not, which is the honest version of both.
 tgtRShort  = not tgtOK ? "" : rAbs(tgtGrossR) + (na(tgtNetR) or tgtGrossR - tgtNetR < 0.10 ? "" : " · net " + rAbs(tgtNetR))
 costTxt    = na(costStop) ? "" : rAbs(costLoadR)
-blockTxt   = blkInstr ? "Non-linear instrument — sizing assumes one quote unit per unit of price. Point value " + str.tostring(pointVal, "#.####") + "." : blkChart ? "Non-standard chart type. Its prices are synthetic — switch on Use manual entry to size from a real price." : ""
+instrTxt   = "Non-linear instrument — sizing assumes one quote unit per unit of price. Point value " + str.tostring(pointVal, "#.####") + "."
+chartTxt   = "Non-standard chart type. Its prices are synthetic — " + (blkChart ? "type a manual entry price to size from a real one." : "live P&L and distances are not shown, and no plan alert is sent.")
+blockTxt   = blkInstr ? instrTxt : blkChart ? chartTxt : ""
 
-// FOOTER, and the whole of the product's standing disclaimer. It replaced a
-// full-width AUTOMATIC SIGNAL / NONE VALIDATED row, which spent the most
-// valuable line on the panel restating something that never changes. The meaning
-// is identical: this tool has no automatic entries and does not claim any.
-FOOTER = "DISCRETIONARY MODE · NO AUTO ENTRIES"
+// THE STATEMENT, last on the panel in every mode. The studies in research/ found
+// no tradable entry rule, so what decides the trade is the two things you typed.
+FOOTER = "NO VALIDATED ENTRY SIGNAL · you choose direction and stop"
 
 int rowsUsed = 0
 var table dash = na
@@ -2224,7 +2241,8 @@ if showTable and barstate.islast
     // and merged cells cannot be un-merged, so table.clear() alone would leave a
     // previous layout's merges behind and shear the next one.
     table.delete(dash)
-    dash := table.new(pos, 3, TBL_ROWS, border_width = 1, border_color = color.new(chart.fg_color, 88), frame_width = 1, frame_color = color.new(chart.fg_color, 78))
+    // Opaque, so candles behind the panel cannot be read as part of a number.
+    dash := table.new(pos, 3, TBL_ROWS, bgcolor = color.new(chart.bg_color, 0), border_width = 1, border_color = color.new(chart.fg_color, 88), frame_width = 1, frame_color = color.new(chart.fg_color, 78))
 
     int r = 0
 
@@ -2265,9 +2283,10 @@ if showTable and barstate.islast
     //
     // DYNAMIC HIERARCHY. With no plan, the market is the subject and gets three
     // full rows. With a plan on, the PLAN is the subject — you are managing a
-    // position, and position, risk and cost matter more than research — so it
-    // goes to the top and the market compresses to a single line. Nothing
-    // behaving normally is printed in either layout.
+    // position, and position, risk and cost matter more than research — so the
+    // market compresses to a single line under it. Above the plan come the
+    // WARNINGS, each on its own row and only while it is true: they say when a
+    // number below must not be acted on, so none may be left out or come last.
     //
     // No z-score, no percentile, no sample count, no per-feed freshness, no
     // research vocabulary, and no adapter housekeeping — an optional feed you
@@ -2298,110 +2317,102 @@ if showTable and barstate.islast
             addRow(dash, r, "SET A PLAN", "", "Enable Trade plan to size a trade", szRef)
             r += 1
         else
-            // ---------- plan first ----------
-            wideRow(dash, r, "BTC TRADE PLAN", cHeadBg, szHead)
-            r += 1
-            wideRow(dash, r, dirTxt + " · " + str.upper(stgTxt), planOK ? cSubBg : cWarnBg, szRef)
+            // ---------- warnings, then the plan ----------
+            if dataBad
+                wideRow(dash, r, "DATA ISSUE · " + mainSent, cBadBg, szRef)
+                r += 1
+            if not chartBTC
+                wideRow(dash, r, "Chart is not BTC. Market context is always " + refSym + "; the plan uses this chart's price.", cWarnBg, szRef)
+                r += 1
+            if blkInstr
+                wideRow(dash, r, instrTxt, cBadBg, szRef)
+                r += 1
+            if not stdChart
+                wideRow(dash, r, chartTxt, cBadBg, szRef)
+                r += 1
+            if pastStop
+                wideRow(dash, r, "PRICE IS AT OR THROUGH YOUR STOP, by " + rAbs(-toStopR), cBadBg, szRef)
+                r += 1
+            if alertsOn and preTxt != ""
+                wideRow(dash, r, preTxt, cWarnBg, szRef)
+                r += 1
+            if liqWarn
+                wideRow(dash, r, "STOP IS AT OR BEYOND THE ESTIMATED LIQUIDATION PRICE — the position would be liquidated before the stop is reached.", cBadBg, szRef)
+                r += 1
+            if qtyTooSmall
+                wideRow(dash, r, tooSmallTxt, cBadBg, szRef)
+                r += 1
+            if capped
+                wideRow(dash, r, "SIZE CAPPED at " + str.tostring(maxLev, "#.#") + "x equity · you asked to risk " + usd(riskBudget), cWarnBg, szRef)
+                r += 1
+
+            table.cell(dash, 0, r, dirTxt + " · " + stgTxt, text_color = cText, bgcolor = planOK ? cHeadBg : cWarnBg, text_size = szHead, text_halign = text.align_left)
+            table.cell(dash, 1, r, alertTxt, text_color = cText, bgcolor = planOK ? cHeadBg : cWarnBg, text_size = szRef, text_halign = text.align_left)
+            table.merge_cells(dash, 1, r, 2, r)
             r += 1
 
-            if planFatal
-                wideRow(dash, r, blockTxt, cBadBg, szBody)
-                r += 1
             // The two INCOMPLETE states name the next action instead of calling
             // it an error. A plan with no stop is not broken, it is unfinished,
-            // and the panel that says "invalid plan" teaches nothing.
-            else if needFill
-                wideRow(dash, r, "SET ACTUAL FILL PRICE AND QUANTITY · what you actually got, in Advanced — plan. The planned size is not used.", cBadBg, szBody)
+            // and the panel that says "invalid plan" teaches nothing. A chart or
+            // an instrument that cannot be sized is the warning above.
+            if needFill
+                wideRow(dash, r, "SET ACTUAL FILL PRICE AND QUANTITY · what you actually got, in Position — after you are in. The planned size is not used.", cBadBg, szBody)
                 r += 1
             else if needStop
-                wideRow(dash, r, planActive ? "SET STOP · the initial stop you placed. The ATR stop is for planning only." : "SET STOP · enter your invalidation price in the settings", cBadBg, szBody)
+                wideRow(dash, r, planActive ? "SET STOP · the initial stop you placed. The ATR stop is for planning only." : atrStopOn and not atrOK ? "ATR STOP CANNOT BE COMPUTED · chart ATR(14) is zero or not available. Type a stop price instead." : "SET STOP · enter your invalidation price in the settings", cBadBg, szBody)
                 r += 1
-            else if not sideOK
-                wideRow(dash, r, na(entryPx) ? "Set a manual entry price." : "The " + (planActive ? "initial " : "") + "stop is on the wrong side of entry for a " + str.lower(dirTxt) + ".", cBadBg, szBody)
+            else if not planFatal and not sideOK
+                wideRow(dash, r, "The " + (planActive ? "initial " : "") + "stop is on the wrong side of entry for a " + str.lower(dirTxt) + ".", cBadBg, szBody)
                 r += 1
-            else
+            else if planOK
                 if planActive
-                    // ACTIVE: the position is on, so the live numbers lead.
-                    addRow(dash, r, "LIVE", rStr(liveR), "1R = " + px(stopDist) + ", fixed at the initial stop", szBody)
-                    r += 1
-                    addRow(dash, r, "NET P&L", susd(livePnlNet), "gross " + susd(livePnlGross) + " · excl. funding", szBody)
-                    r += 1
-                addRow(dash, r, "ENTRY", px(entryPx), entryLive ? "live" : posOpen ? "filled" : "planned", szBody)
-                r += 1
-                addRow(dash, r, "STOP", px(stopNow), stopMoved ? "moved · initial " + px(stopPx) : stopPctOnly, szBody)
-                r += 1
-                if tgtOK
-                    addRow(dash, r, "TARGET", px(tgtPx), tgtRShort, szBody)
+                    // ACTIVE: the position is on, so the live result leads.
+                    addRow(dash, r, "NET P&L", susd(livePnlNet), stdChart ? "gross " + rStr(liveR) + " / " + susd(livePnlGross) + " · excl. funding" : "not shown on this chart type", szBody)
                     r += 1
                 else
-                    addRow(dash, r, "TARGET", tgtWrong ? "NOT USED" : "not set", tgtWrong ? tgtWrongTxt : useCustomTgt ? "set a custom target price" : "", szBody)
+                    addRow(dash, r, "ENTRY", px(entryPx), entryLive ? "live" : "planned", szBody)
+                    r += 1
+                addRow(dash, r, "STOP", px(stopNow), planActive ? toStopTxt + (toStopR > 0 ? " away" : "") + (stopMoved ? " · moved, initial " + px(stopPx) : "") : stopPctOnly, szBody)
+                r += 1
+                if tgtOK
+                    addRow(dash, r, "TARGET", px(tgtPx), planActive ? toTgtTxt + (toTargetR > 0 ? " to go" : "") + " · at " + tgtRShort + (alertsOn and preTgt ? " · already through when this loaded, no alert sent" : "") : tgtRShort, szBody)
+                    r += 1
+                else
+                    addRow(dash, r, "TARGET", tgtWrong ? "NOT USED" : "not set", tgtWrong ? tgtWrongTxt : "", szBody)
+                    r += 1
+                // No size, and no number derived from one, when the exchange would
+                // reject it: the warning above says so. A quantity that cannot be
+                // ordered is not a smaller plan.
+                if not qtyTooSmall
+                    addRow(dash, r, "SIZE", qtyTxt, (planActive ? "filled at " + px(entryPx) + " · " : "") + usd(notional) + (planActive or stepKnown ? "" : " · " + stepTxt), szBody)
+                    r += 1
+                    // Never "max loss". It is what the stop costs IF it fills at
+                    // its price, and the row says so.
+                    addRow(dash, r, planActive ? "INITIAL RISK" : "LOSS AT STOP", usd(actRisk), "est. " + riskPctOnly + (planActive ? " · 1R = " + px(stopDist) : " · " + STOP_CAVEAT), szBody)
                     r += 1
                 if planActive
-                    addRow(dash, r, "TO STOP", toStopTxt, pastStop ? "price is at or through your stop" : "", szBody)
+                    // What the stop is worth where it sits NOW. Separate from
+                    // the initial risk because a trailed stop is a profit.
+                    addRow(dash, r, "AT STOP NOW", susd(stopPnl), (stopPnl >= 0 ? "est. locked-in gain" : "est. loss") + " · " + STOP_CAVEAT, szBody)
                     r += 1
-                    if tgtOK
-                        addRow(dash, r, "TO TARGET", toTgtTxt, "", szBody)
-                        r += 1
+                addRow(dash, r, "COST / BREAKEVEN", usd(costStop) + " / " + px(rt(bePx)), costTxt + (costTxt == "" ? "" : " · ") + str.tostring(beBp, "#.#") + " bp · excl. funding", szBody)
+                r += 1
                 // PRICE→ENTRY answers "how far is the market from where I said I
                 // would get in". With a live entry that distance is zero by
                 // construction, so the row would print +0.00R / $0 / 0.00% on
                 // every bar forever. A row that can only say one thing is not
                 // information, it is furniture.
-                else if not entryLive
-                    addRow(dash, r, "PRICE→ENTRY", rStr(toEntryR), susd(toEntryUsd) + " · " + (na(toEntryPct) ? "" : str.tostring(toEntryPct, "#.##") + "%"), szBody)
+                if not planActive and not entryLive
+                    addRow(dash, r, "PRICE→ENTRY", rStr(toEntryR), stdChart ? susd(toEntryUsd) + " · " + str.tostring(toEntryPct, "#.##") + "%" : "not shown on this chart type", szBody)
                     r += 1
-                if qtyTooSmall
-                    // No size, and no number derived from one. A quantity the
-                    // exchange will reject is not a smaller plan.
-                    wideRow(dash, r, tooSmallTxt, cBadBg, szRef)
-                    r += 1
-                else
-                    addRow(dash, r, "POSITION", usd(notional), qtyTxt + (stepTxt == "" ? "" : " · " + stepTxt), szBody)
-                    r += 1
-                    // Never "max loss". It is what the stop costs IF it fills at
-                    // its price, and the row says so.
-                    addRow(dash, r, planActive ? "INITIAL RISK" : "LOSS AT STOP", usd(actRisk), "est. " + riskPctOnly + (capped ? "  ·  SIZE CAPPED" : ""), szBody)
-                    r += 1
-                    if capped
-                        addRow(dash, r, "", "requested " + usd(riskBudget), "capped at " + str.tostring(maxLev, "#.#") + "x equity", szRef)
-                        r += 1
-                    if planActive
-                        // What the stop is worth where it sits NOW. Separate from
-                        // the initial risk because a trailed stop is a profit.
-                        addRow(dash, r, "AT STOP NOW", susd(stopPnl), stopPnl >= 0 ? "est. locked-in gain" : "est. loss", szBody)
-                        r += 1
-                    addRow(dash, r, "", "", STOP_CAVEAT, szRef)
-                    r += 1
-                    addRow(dash, r, "COST", usd(costStop), costTxt + (planActive ? "" : costOn ? "  ·  in sizing" : "  ·  not in sizing") + " · excl. funding", szBody)
-                    r += 1
-                    if levOn
-                        addRow(dash, r, "MARGIN", usd(margin), str.tostring(levIn, "#.#") + "x isolated" + (margin > equity ? " · MORE THAN EQUITY" : ""), szBody)
-                        r += 1
-                        addRow(dash, r, "LIQUIDATION", liqTxt, "estimate · ignores fees, funding, tiers", szBody)
-                        r += 1
-                        if liqWarn
-                            wideRow(dash, r, "STOP IS AT OR BEYOND THE ESTIMATED LIQUIDATION PRICE — the position would be liquidated before the stop is reached.", cBadBg, szRef)
-                            r += 1
-                addRow(dash, r, "BREAKEVEN", px(rt(bePx)), na(beBp) ? "" : str.tostring(beBp, "#.#") + " bp", szBody)
-                r += 1
-                if alertsOn
-                    addRow(dash, r, "ALERTS", alPlanning or alLive ? "on" : "idle", alPlanning or alLive ? alertNote : "a market-following entry is never alerted", szRef)
-                    r += 1
-                    if preTxt != ""
-                        wideRow(dash, r, preTxt, cWarnBg, szRef)
-                        r += 1
-                if not chartBTC
-                    wideRow(dash, r, "Chart is not BTC. Market context is always " + refSym + "; the plan uses this chart's price.", cWarnBg, szRef)
+                if levOn and not qtyTooSmall
+                    addRow(dash, r, "MARGIN / LIQUIDATION", usd(margin) + " / " + (levBad ? "not shown" : liqTxt), levBad ? levBadTxt : str.tostring(levIn, "#.#") + "x isolated" + (margin > equity ? " · MORE THAN EQUITY" : "") + " · estimate, ignores fees, funding, tiers", szBody)
                     r += 1
 
-            // Market context, compressed. It is still the second thing on the
-            // panel, not the seventh, because a position without context is how
+            // Market context, compressed. A position without context is how
             // people end up short into a squeeze.
-            addRow(dash, r, "4H CONTEXT", "", ctxOneLine, szRef)
+            addRow(dash, r, "MARKET", "", "4H · " + ctxOneLine, szRef)
             r += 1
-            if not coreOK or oiLooksNotional
-                addRow(dash, r, "DATA", "", mainSent, szRef)
-                r += 1
 
         wideRow(dash, r, FOOTER, cZebra, szRef)
         r += 1
@@ -2544,9 +2555,9 @@ if showTable and barstate.islast
             // an unmoved stop cannot read as two different stops.
             measRow(dash, r, planActive ? "STOP" : "INVALIDATION", (stopMoved ? "initial " + px(stopPx) + "  ·  current " + px(stopNow) : px(stopPx)) + "  (" + stopPctTxt + ")", atrStopOn ? "ATR STOP" : stopMoved ? "MOVED" : planActive ? "AT INITIAL" : "MANUAL STOP")
             r += 1
-            measRow(dash, r, "TARGET", tgtOK ? px(tgtPx) + "  (" + tgtRTxt + ")" : tgtWrong ? tgtWrongTxt : "not set", useCustomTgt ? "CUSTOM TARGET" : "R MULTIPLE")
+            measRow(dash, r, "TARGET", tgtOK ? px(tgtPx) + "  (" + tgtRTxt + ")" : tgtWrong ? tgtWrongTxt : "not set", tgtIn > 0 ? "CUSTOM TARGET" : "R MULTIPLE")
             r += 1
-            measRow(dash, r, "RISK PER UNIT", str.tostring(lossPerUnit, "#.##") + "  = stop " + str.tostring(stopDist, "#.##") + " + cost " + str.tostring(costEntryU + costStopU, "#.##"), planActive ? "" : costOn ? "COSTS IN SIZING" : "COSTS NOT IN SIZING")
+            measRow(dash, r, "RISK PER UNIT", str.tostring(lossPerUnit, "#.##") + "  = stop " + str.tostring(stopDist, "#.##") + " + cost " + str.tostring(costEntryU + costStopU, "#.##"), planActive ? "" : "COSTS IN SIZING")
             r += 1
             measRow(dash, r, "SIZE", qtyTooSmall ? "cannot be ordered  ·  sizes to " + qtyFmt(qtyIdeal) + ", minimum " + qtyFmt(qtyStep) : qtyTxt + "  (" + usd(notional) + ")" + (stepTxt == "" ? "" : "  ·  " + stepTxt), qtyTooSmall ? "BELOW MIN ORDER" : "")
             r += 1

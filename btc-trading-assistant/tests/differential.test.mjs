@@ -31,9 +31,8 @@
 // removals in research/MIGRATION.md.
 
 // v1.1 NOTE — WHAT "IDENTICAL" MEANS ONCE COSTS EXIST.
-// The planner differential runs with "Include costs in position sizing" OFF,
-// where riskPerUnit collapses to the gross stop distance and the arithmetic is
-// v1.0's exactly. That is the honest comparison: cost-aware sizing is NEW
+// The planner differential runs with both cost rates at 0, where the loss per unit
+// is the gross stop distance and the arithmetic is v1.0's exactly. That is the honest comparison: cost-aware sizing is NEW
 // behaviour and cannot be checked against a baseline that never had it, so it is
 // verified against independently computed ground truth in main.test.mjs instead.
 // Turning costs on and then declaring the result identical would be comparing
@@ -316,11 +315,11 @@ export async function plannerDifferential() {
     let x = src;
     if (isNew) {
       x = setBool(x, 'Enable trade plan', true);
-      // Costs OFF: this compares the arithmetic v1.0 actually had.
-      x = setBool(x, 'Include costs in position sizing', false);
-      x = setBool(x, 'Use manual entry', c.entry > 0);
+      // Costs at 0: this compares the arithmetic v1.0 actually had.
+      x = setNum(x, 'Entry cost (bp)', '0.0');
+      x = setNum(x, 'Exit cost (bp)', '0.0');
       x = setBool(x, 'Use ATR stop', c.stop <= 0);
-      x = setNum(x, '  Manual entry price', c.entry.toFixed(1));
+      x = setNum(x, 'Manual entry price (0 = current price)', c.entry.toFixed(1));
       x = setNum(x, 'Stop price', c.stop.toFixed(1));
       x = setNum(x, '  ATR multiple', '1.5');
       x = setNum(x, 'Risk (%)', c.risk.toFixed(2));

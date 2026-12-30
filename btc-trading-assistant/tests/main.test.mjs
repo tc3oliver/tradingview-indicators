@@ -37,12 +37,11 @@ export const plan = (o = {}) => {
   // because they are different things: one is where you intend to get in, the
   // other is where you did.
   const entry = o.entry ?? 0;
-  x = setBool(x, 'Use manual entry', entry > 0);
-  x = setNum(x, '  Manual entry price', entry.toFixed(2));
-  x = setNum(x, '  Actual fill price', entry.toFixed(2));
+  x = setNum(x, 'Manual entry price (0 = current price)', entry.toFixed(2));
+  x = setNum(x, 'Actual fill price', entry.toFixed(2));
   // An open position is described by what was filled, never by the planned size.
-  x = setNum(x, '  Actual quantity', String(o.fillQty ?? 0.1));
-  x = setNum(x, '  Current stop price (0 = initial stop)', (o.curStop ?? 0).toFixed(2));
+  x = setNum(x, 'Actual quantity', String(o.fillQty ?? 0.1));
+  x = setNum(x, 'Current stop price (0 = initial stop)', (o.curStop ?? 0).toFixed(2));
   if ((o.stage ?? 'Planning') === 'Active' || o.posOpen) x = setBool(x, 'Position opened', true);
 
   // No stop price means the ATR stop, which is how the old grid expressed
@@ -51,20 +50,15 @@ export const plan = (o = {}) => {
   x = setNum(x, 'Stop price', (o.stop ?? 0).toFixed(2));
   x = setNum(x, '  ATR multiple', (o.atrMult ?? 1.5).toFixed(2));
 
-  x = setBool(x, 'Use custom target', (o.target ?? 0) > 0);
-  x = setNum(x, '  Custom target price', (o.target ?? 0).toFixed(2));
-  x = setNum(x, '  Target (R)', (o.tgtR ?? 2).toFixed(2));
+  x = setNum(x, 'Custom target price (0 = use Target R)', (o.target ?? 0).toFixed(2));
+  x = setNum(x, 'Target (R)', (o.tgtR ?? 2).toFixed(2));
 
   x = setNum(x, 'Account equity', (o.eq ?? 10000).toFixed(2));
   x = setNum(x, 'Risk (%)', (o.risk ?? 1).toFixed(4));
   x = setNum(x, 'Max exposure (x equity)', (o.lev ?? 100).toFixed(2));
-  x = setBool(x, 'Include costs in position sizing', o.cost !== false);
-  x = setNum(x, '  Entry cost (bp)', (o.entryBp ?? 5).toFixed(2));
-  x = setNum(x, '  Exit cost (bp)', (o.exitBp ?? 5).toFixed(2));
-  if (o.riskCash != null) {
-    x = setBool(x, 'Use fixed cash risk', true);
-    x = setNum(x, '  Fixed risk amount ($)', o.riskCash.toFixed(2));
-  }
+  x = setNum(x, 'Entry cost (bp)', (o.entryBp ?? 5).toFixed(2));
+  x = setNum(x, 'Exit cost (bp)', (o.exitBp ?? 5).toFixed(2));
+  if (o.riskCash != null) x = setNum(x, 'Fixed cash risk ($, 0 = use Risk %)', o.riskCash.toFixed(2));
   if (o.alerts) x = setBool(x, 'Enable plan alerts', true);
   if (o.alertR) x = setBool(x, '  Also alert at 1R / 2R / 3R', true);
   return x;
@@ -164,8 +158,8 @@ export async function sourceChecks() {
   // That marker is a second price level this script cannot control, and two
   // levels both claiming to be the stop is a worse product than one you type.
   check(!/input\.price\(/.test(code), 'no input.price() anywhere — the script owns every price level drawn on the chart');
-  for (const p of ['Stop price', '  Manual entry price', '  Custom target price', '  Actual fill price']) {
-    check(new RegExp(`input\\.float\\([^\\n]*"${p}"`).test(RAW), `${p.trim()} is an input.float(), typed rather than dragged`);
+  for (const p of ['Stop price', 'Manual entry price (0 = current price)', 'Custom target price (0 = use Target R)', 'Actual fill price']) {
+    check(new RegExp(`input\\.float\\([^\\n]*"${esc(p)}"`).test(RAW), `${p.trim()} is an input.float(), typed rather than dragged`);
   }
   // ...and the tooltips must not still promise a drag that no longer exists.
   const dragTips = [...RAW.matchAll(/tooltip = "([^"]*)"/g)].map((m) => m[1]).filter((t) => /\bdrag\b/i.test(t) && !/[Nn]ot draggable|rather than dragged/.test(t));
@@ -461,6 +455,9 @@ export async function semanticChecks() {
   check(trN > 0 && trBad === 0, `engaged trend state always agrees in sign with its raw ATR distance (${trN} bars)`);
 }
 
+// The panel's last row in every mode.
+const STATEMENT = 'NO VALIDATED ENTRY SIGNAL · you choose direction and stop';
+
 // ---------------------------------------------------------------------------
 export async function panelChecks() {
   section('§13–§16 / §22–§25 THE PANEL — what a user is allowed to be shown');
@@ -489,7 +486,7 @@ export async function panelChecks() {
 
   // §15: the disclaimer changed FORM, not meaning. The old full-width
   // AUTOMATIC SIGNAL / NONE VALIDATED row is gone; the footer replaces it.
-  check(/DISCRETIONARY MODE · NO AUTO ENTRIES/.test(text), '§15: the footer states discretionary mode with no auto entries');
+  check(decision.at(-1) === STATEMENT, '§15: the last row states that there is no validated entry signal and that you choose');
   check(!/AUTOMATIC SIGNAL/.test(text), '§15: ...and no longer spends a headline row restating it');
   check(/SET A PLAN/.test(text), 'with no plan, the panel says how to make one');
 
@@ -509,25 +506,24 @@ export async function panelChecks() {
   const withPlan = readTable(await run(rows, { source: planned }));
   const wp = withPlan.join('\n');
   check(/\bLONG\b/.test(wp), 'a direction appears only once the user has entered one');
-  check(withPlan[0].includes('BTC TRADE PLAN'), '§16: with a plan on, the PLAN is the first thing on the panel');
-  check(/4H CONTEXT/.test(wp) && /·/.test(wp), '§16: ...and the market context compresses to a single line');
-  for (const row of ['ENTRY', 'STOP', 'TARGET', 'POSITION', 'LOSS AT STOP', 'COST', 'BREAKEVEN', 'PRICE→ENTRY']) {
+  check(/^LONG · PLANNING/.test(withPlan.filter((l) => !/^DATA ISSUE/.test(l))[0]), '§16: with a plan on, the PLAN is the first thing on the panel after any warning');
+  check(withPlan.filter((l) => /^MARKET \|/.test(l)).length === 1 && /MARKET \|[^\n]*4H · /.test(wp) && !/VOLATILITY|POSITIONING/.test(wp), '§16: ...and the market context compresses to a single line');
+  for (const row of ['ENTRY', 'STOP', 'TARGET', 'SIZE', 'LOSS AT STOP', 'COST / BREAKEVEN', 'PRICE→ENTRY']) {
     check(wp.includes(row), `Planning view shows ${row}`);
   }
-  // Renamed from SIZE and RISK after a real screenshot: "SIZE 0.0139 BTC" reads
-  // as the smaller number of the two, and "RISK" is the word every other row on
-  // the panel is also about. POSITION leads with the money; LOSS AT STOP says
-  // what the number actually is — an estimate at the stop's price, not a maximum.
-  check(!/\bSIZE\b(?!\s+CAPPED)/.test(wp) && !/^RISK/m.test(wp), 'Decision says POSITION and LOSS AT STOP, not SIZE and RISK');
-  check(!/ATR \d/.test(wp.split('4H CONTEXT')[0].split('STOP')[1] ?? ''), 'the Decision stop row carries a percentage, not an ATR multiple');
-  check(/DISCRETIONARY MODE/.test(wp), 'the disclaimer survives an entered plan');
+  // SIZE leads with the quantity, which is what goes in the order ticket, and has
+  // the money beside it. LOSS AT STOP says what the number actually is — an
+  // estimate at the stop's price, not a maximum.
+  check(/^SIZE \| [\d.]+ BTC \| \$\d+/m.test(wp) && !/^RISK/m.test(wp), 'Decision says SIZE, as a quantity with its value beside it, and LOSS AT STOP, not RISK');
+  check(!/ATR \d/.test(wp.split('MARKET')[0].split('STOP')[1] ?? ''), 'the Decision stop row carries a percentage, not an ATR multiple');
+  check(withPlan.at(-1) === STATEMENT, 'the disclaimer survives an entered plan');
   const leaked2 = FORBIDDEN.filter((w) => wp.toLowerCase().includes(w.toLowerCase()));
   check(leaked2.length === 0, `Planning view carries no research vocabulary either (${leaked2.join(', ') || 'clean'})`);
 
   // §11: ACTIVE swaps the planning row for live tracking.
   const act = readTable(await run(rows, { source: setBool(planned, 'Position opened', true) })).join('\n');
-  for (const row of ['LIVE', 'NET P&L', 'TO STOP', 'TO TARGET']) {
-    check(act.includes(row), `Active view shows ${row}`);
+  for (const [what, re] of [['live R', /NET P&L \| [^|]*\| gross [+-][\d.]+R/], ['net P&L', /NET P&L \| [+-]\$/], ['distance to the stop', /STOP \| [^|]*\| [\d.]+R away/], ['distance to the target', /TARGET \| [^|]*\| ([\d.]+R to go|REACHED)/]]) {
+    check(re.test(act), `Active view shows ${what}`);
   }
   check(!/PRICE→ENTRY/.test(act), 'Active view drops PRICE→ENTRY — the entry is already taken');
 
@@ -571,7 +567,7 @@ export async function panelChecks() {
   check(/planOn = input\.bool\(false/.test(RAW), 'the trade plan is off by default');
   check(/extOn      = input\.bool\(false/.test(RAW), 'external context is off by default');
   check(/alertsOn = input\.bool\(false/.test(RAW), 'plan alerts are off by default');
-  check(/useCost = input\.bool\(true/.test(RAW), 'costs are INCLUDED in sizing by default — the honest default');
+  check(!RAW.includes('"Include costs in position sizing"') && /qtyRaw = planOK \? riskBudget \/ lossPerUnit : na/.test(RAW), 'costs are INCLUDED in sizing, with no switch to take them out');
   for (const a of ['funding', 'ETF flow', 'long-liquidation', 'short-liquidation']) {
     const src = enable(BASE, a);
     check(src !== BASE, `${a} adapter is off by default`);
@@ -670,7 +666,7 @@ export async function instrumentChecks() {
   check(/BELOW MINIMUM ORDER/.test(readTable(tiny).join('\n')), '...and named on the panel');
 
   // §24: printed and drawn levels sit on the instrument's tick grid.
-  check(/mtick = syminfo\.mintick/.test(RAW) && /math\.floor\(p \/ mtick \+ 0\.5 \+ 1e-9\) \* mtick/.test(RAW),
+  check(/mtick = syminfo\.mintick/.test(RAW) && /math\.floor\(p \/ mtick \* \(1 \+ TICK_REL\) \+ 0\.5 \+ 1e-9\) \* mtick/.test(RAW),
     'levels are rounded to the instrument tick, written out so it is observable offline');
 }
 
@@ -686,9 +682,6 @@ export async function instrumentChecks() {
 function truth(o, entryLive, atr) {
   const isLong = (o.dir ?? 'Long') === 'Long';
   const s = isLong ? 1 : -1;
-  const on = o.cost !== false;
-  // The switch decides whether costs enter the SIZE. The rates themselves are
-  // charged in every money figure whatever it says.
   const e = (o.entryBp ?? 5) / 10000;
   const x = (o.exitBp ?? 5) / 10000;
   const entry = (o.entry ?? 0) > 0 ? o.entry : entryLive;
@@ -697,7 +690,7 @@ function truth(o, entryLive, atr) {
   const costEntryU = entry * e;
   const costStopU = stop * x;
   const lossPerUnit = dist + costEntryU + costStopU;
-  const riskPerUnit = on ? lossPerUnit : dist;
+  const riskPerUnit = lossPerUnit;
   const eq = o.eq ?? 10000;
   const budget = o.riskCash != null ? o.riskCash : eq * (o.risk ?? 1) / 100;
   const qtyRaw = budget / riskPerUnit;
@@ -731,15 +724,14 @@ export async function plannerChecks() {
   const CASES = [
     { why: 'long · manual stop · costs on',            entry: ENTRY, stop: STOP, eq: 25000, risk: 2 },
     { why: 'short · manual stop · costs on',           dir: 'Short', entry: ENTRY, stop: ENTRY + DIST, eq: 25000, risk: 2 },
-    { why: 'long · costs out of sizing: v1.0 size      ', entry: ENTRY, stop: STOP, eq: 25000, risk: 2, cost: false },
-    { why: 'short · costs OFF',                        dir: 'Short', entry: ENTRY, stop: ENTRY + DIST, eq: 25000, risk: 2, cost: false },
+    { why: 'long · both rates 0: v1.0 size',           entry: ENTRY, stop: STOP, eq: 25000, risk: 2, entryBp: 0, exitBp: 0 },
+    { why: 'short · both rates 0',                     dir: 'Short', entry: ENTRY, stop: ENTRY + DIST, eq: 25000, risk: 2, entryBp: 0, exitBp: 0 },
     { why: 'long · ATR stop · live entry',             eq: 25000, risk: 1 },
     { why: 'short · ATR stop · live entry',            dir: 'Short', eq: 25000, risk: 1 },
     { why: 'fixed cash risk instead of percent',       entry: ENTRY, stop: STOP, riskCash: 750, eq: 25000 },
     { why: 'exposure cap binds',                       entry: ENTRY, stop: ENTRY - 50, eq: 100000, risk: 5, lev: 1 },
     { why: 'manual target',                            entry: ENTRY, stop: STOP, target: TARGET, eq: 25000, risk: 2 },
     { why: 'asymmetric costs (2 bp in, 12 bp out)',    entry: ENTRY, stop: STOP, eq: 25000, risk: 2, entryBp: 2, exitBp: 12 },
-    { why: 'zero costs by rate, costs still enabled',  entry: ENTRY, stop: STOP, eq: 25000, risk: 2, entryBp: 0, exitBp: 0 },
   ];
 
   for (const c of CASES) {
@@ -761,14 +753,14 @@ export async function plannerChecks() {
   // §5: the promise. With costs on, being stopped out costs what you said you
   // would risk — the stop loss AND the round trip, not the stop loss alone.
   const withCost = await run(sample, { source: plan({ entry: ENTRY, stop: STOP, eq: 25000, risk: 2 }) });
-  const noCost = await run(sample, { source: plan({ entry: ENTRY, stop: STOP, eq: 25000, risk: 2, cost: false }) });
+  const noCost = await run(sample, { source: plan({ entry: ENTRY, stop: STOP, eq: 25000, risk: 2, entryBp: 0, exitBp: 0 }) });
   const qc = fin(ser(withCost, 't_qty')).at(-1), qn = fin(ser(noCost, 't_qty')).at(-1);
   check(qc < qn, `including costs makes the position SMALLER (${qc.toFixed(6)} vs ${qn.toFixed(6)}), which is the whole point`);
   const realisedLoss = qc * (DIST + ENTRY * 0.0005 + STOP * 0.0005);
   check(Math.abs(realisedLoss - 500) < 1e-6, `total loss at the stop equals the 500 budgeted (${realisedLoss.toFixed(6)})`);
   const naiveLoss = qn * (DIST + ENTRY * 0.0005 + STOP * 0.0005);
   check(naiveLoss > 500, `...whereas sizing without costs would have lost ${naiveLoss.toFixed(2)} against the same 500 budget`);
-  check(near(fin(ser(noCost, 't_riskPerUnit')).at(-1), DIST), 'with costs off, risk per unit IS the gross stop distance — v1.0 behaviour exactly');
+  check(near(fin(ser(noCost, 't_riskPerUnit')).at(-1), DIST), 'with both rates at 0, risk per unit IS the gross stop distance — v1.0 behaviour exactly');
 
   // §7: break-even is where the position has paid for itself, verified by
   // simulating the exit rather than by re-reading the formula.
@@ -978,17 +970,24 @@ export async function uxChecks() {
   const RETIRED = ['Stage', 'Entry', 'Stop', 'Target', 'Risk per trade'];
   const stillThere = INPUTS.filter((i) => i.dropdown && RETIRED.includes(i.label)).map((i) => i.label);
   check(stillThere.length === 0, `the mode dropdowns are gone, not merely hidden (${stillThere.join(', ') || 'none remain'})`);
-  for (const b of ['Use manual entry', 'Use ATR stop', 'Use custom target', 'Use fixed cash risk', 'Position opened']) {
+  for (const b of ['Use ATR stop', 'Position opened']) {
     const i = INPUTS.find((x) => x.label === b);
     check(i?.fn === 'input.bool', `"${b}" is a checkbox — two behaviours do not need a dropdown`);
   }
 
+  // The other three behaviours are one number each, where 0 is the default way.
+  for (const l of ['Manual entry price (0 = current price)', 'Custom target price (0 = use Target R)', 'Fixed cash risk ($, 0 = use Risk %)', 'Position leverage (x, 0 = not shown)']) {
+    const i = INPUTS.find((x) => x.label === l);
+    check(i?.fn === 'input.float' && new RegExp(`input\\.float\\(0\\.0, "${esc(l)}"`).test(RAW), `"${l}" is one field, off at 0`);
+  }
+  check(['Use manual entry', 'Use custom target', 'Use fixed cash risk', 'Show margin and estimated liquidation'].every((l) => !RAW.includes(`"${l}"`)), '...with no separate switch left beside any of them');
+
   // Group ordering is what a user actually reads: the two plain-language groups
   // must come before anything called Advanced.
   const order = [...new Set(INPUTS.map((i) => i.group).filter(Boolean))];
-  check(order[0] === 'Trade plan' && order[1] === 'Account', `the first two groups are the ones a beginner needs (${order.slice(0, 2).join(', ')})`);
+  check(order[0] === 'Trade plan' && order[1] === 'Position — after you are in' && order[2] === 'Account', `the first groups are the plan, the position once it is on, and the account (${order.slice(0, 3).join(', ')})`);
   const advIdx = order.findIndex((g) => g.startsWith('Advanced'));
-  check(advIdx === 2, `everything advanced is labelled Advanced and comes after (${order.join(' · ')})`);
+  check(advIdx === 3, `everything advanced is labelled Advanced and comes after (${order.join(' · ')})`);
   note(`${INPUTS.length} inputs total · ${SIMPLE.length} on the simple path · ${INPUTS.filter((i) => i.dropdown).length} dropdowns remain, none of them a plan mode`);
 
   // ---- tooltips on the four core controls, in plain language ----------------
@@ -1012,7 +1011,7 @@ export async function uxChecks() {
   check(Math.abs(g('t_target') - (sample[i].close + 2 * (sample[i].close - STOP))) < 1e-6, 'default target is 2R — no target mode to choose');
   check(Math.abs(g('t_riskBudget') - 100) < 1e-9, 'default risk is 1% of a 10,000 account — no risk mode to choose');
   check(bser(bare, 'planActive')[i] === 0, 'a new plan is PLANNING — no stage to choose');
-  check(bser(bare, 'costOn')[i] === 1, 'costs are in the sizing by default, because leaving them out flatters the size');
+  check(Math.abs(g('t_actRisk') - 100) < 1e-6 && g('t_costStop') > 0, 'costs are in the sizing by default, because leaving them out flatters the size');
   check(fin(ser(bare, 't_qty')).length > 0, 'and a direction plus a stop is enough to produce a position size');
 
   // ---- no stop, no size ----------------------------------------------------
@@ -1052,7 +1051,7 @@ export async function uxChecks() {
   const planning = readTable(await run(sample, { source: plan({ entry: ENTRY, stop: STOP }) })).join('\n');
   const active = readTable(await run(sample, { source: plan({ entry: ENTRY, stop: STOP, stage: 'Active' }) })).join('\n');
   check(/PLANNING/.test(planning) && /PRICE→ENTRY/.test(planning), 'Position opened OFF reads as PLANNING semantics');
-  check(/ACTIVE/.test(active) && /LIVE/.test(active) && /TO STOP/.test(active), 'Position opened ON reads as ACTIVE semantics');
+  check(/ACTIVE/.test(active) && /NET P&L/.test(active) && /R away/.test(active), 'Position opened ON reads as ACTIVE semantics');
   check(!/Stage/.test(planning) && !/Entry mode/i.test(planning) && !/Risk mode/i.test(planning),
     'the Decision panel names no internal mode — ACTIVE and PLANNING are status, not settings');
 }
@@ -1230,10 +1229,10 @@ export async function scaleAlignmentChecks() {
     ['ENTRY', 'entryPx', 'lnEntry'],
     ['STOP', 'stopNow', 'lnStop'],
     ['TARGET', 'tgtPx', 'lnTgt'],
-    ['BREAKEVEN', 'rt\\(bePx\\)', 'lnBE'],
+    ['COST / BREAKEVEN', 'rt\\(bePx\\)', 'lnBE'],
   ];
   for (const [row, v, handle] of LEVELS) {
-    const printed = new RegExp(`addRow\\(dash, r, "${row}", px\\(${v}\\)`).test(RAW);
+    const printed = new RegExp(`addRow\\(dash, r, "${row}", (usd\\(costStop\\) \\+ " / " \\+ )?px\\(${v}\\)`).test(RAW);
     const drawn = new RegExp(`${handle}\\s*:= lvlLine\\(${handle},\\s*lineL,[^\\n]*\\? ${v} : na`).test(RAW);
     check(printed && drawn, `${row}: the panel prints ${v.replace(/\\/g, '')} and the line is drawn at the same expression — one value, two renderings`);
   }
@@ -1255,9 +1254,9 @@ export async function scaleAlignmentChecks() {
   // the formatter's, and asserting on it would be asserting on the harness.
   const cell = (row) => {
     const line = table.find((l) => l.startsWith(row + ' |'));
-    return line ? Number((line.split(' | ')[1] ?? '').replace(/,/g, '')) : NaN;
+    return line ? Number((line.split(' | ')[1] ?? '').split(' / ').at(-1).replace(/,/g, '')) : NaN;
   };
-  for (const [row, key] of [['ENTRY', 't_entry'], ['STOP', 't_stop'], ['TARGET', 't_target'], ['BREAKEVEN', 't_bePx']]) {
+  for (const [row, key] of [['ENTRY', 't_entry'], ['STOP', 't_stop'], ['TARGET', 't_target'], ['COST / BREAKEVEN', 't_bePx']]) {
     const shown = cell(row);
     const coord = ser(ctx, key)[i];
     check(Math.abs(shown - coord) < 0.005, `${row}: the panel says ${shown} and the line is drawn at ${coord}`);
