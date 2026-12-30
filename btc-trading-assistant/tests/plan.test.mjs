@@ -253,6 +253,21 @@ export async function planChecks() {
     check(/THROUGH by 0\.50?R/.test(panel(c)), `O7 ${dir.toLowerCase()}: and the panel says THROUGH`);
   }
 
+  // The same defect on the other side: distance-to-target was an absolute value
+  // too, so a position half an R PAST its target read as half an R short of it.
+  for (const dir of ['Long', 'Short']) {
+    const L = dir === 'Long';
+    // Target 2R: 1100 / 900. The last bar closes 0.5R beyond it.
+    const o = { dir, entry: 1000, stop: L ? 950 : 1050, stage: 'Active' };
+    const c = await go([...flat(1000, WARM), L ? [1000, 1130, 999, 1125] : [1000, 1001, 870, 875]], o);
+    check(near(last(c, 't_toTargetR'), -0.5), `O7 ${dir.toLowerCase()}: half an R PAST the target is −0.50R, not +0.50R (got ${last(c, 't_toTargetR')})`);
+    check(/TO TARGET \| REACHED/.test(panel(c)), `O7 ${dir.toLowerCase()}: and the panel says REACHED`);
+    // Short of the target it is still the plain positive distance.
+    const b = await go([...flat(1000, WARM), L ? [1000, 1060, 999, 1050] : [1000, 1001, 940, 950]], o);
+    check(near(last(b, 't_toTargetR'), 1) && near(last(b, 't_toStopR'), 2) && near(last(b, 't_liveR'), 1),
+      `O7 ${dir.toLowerCase()}: at +1R the target is 1R ahead, the stop 2R behind and live R is +1 (${last(b, 't_toTargetR')} / ${last(b, 't_toStopR')} / ${last(b, 't_liveR')})`);
+  }
+
   // ===================================================================== 8 ==
   // OBSERVATION 8 — size came from unrounded prices, and from no order step.
   {
@@ -464,4 +479,15 @@ export async function planChecks() {
     check(/a gap or slippage loses more/.test(panel(closed)) && /excl\. funding/.test(panel(closed)), 'the panel says a stop can fill worse than its price, and that funding is not included');
     note('NOT VERIFIED OFFLINE: tick-by-tick rollback on a realtime bar, and delivery by a server-side alert. See TRADINGVIEW-VALIDATION.md.');
   }
+
+  // LET V8 FINISH BEFORE THE RUNNER EXITS. This section compiles the whole
+  // script some two hundred times, and V8 baseline-compiles the newest of those
+  // on a background thread. If the runner calls process.exit() while that thread
+  // is waiting for a garbage collection only the main thread can perform, the
+  // main thread — now blocked joining it — never performs it, and the process
+  // prints its summary and hangs for ever. Seen in a stack sample:
+  // BaselineBatchCompilerJob → CollectionBarrier::AwaitCollectionBackground on
+  // the worker, WorkerThreadsTaskRunner::Shutdown → uv_thread_join on main.
+  // Returning to the event loop for a moment lets the pending collection run.
+  await new Promise((r) => setTimeout(r, 1000));
 }
