@@ -76,9 +76,10 @@ It is computed by a different algorithm and then compared — agreement only mea
 something if the two derivations are independent. Indicators that involve time,
 persistent state, or drawings also carry a no-repaint prefix-invariance test.
 
-`btc-trading-assistant` needs a local 4H dataset built once with
-`btc-trading-assistant/tools/fetch-4h.mjs` — Binance history, deliberately not
-committed. It also keeps the two indicators it replaced under `tests/baseline/`,
+`btc-trading-assistant` runs on a committed synthetic 4H dataset, generated
+from a fixed seed and verified by checksum, so its tests need no network. (Its
+`tools/fetch-4h.mjs` fetches real Binance history for optional local runs; that
+data is never committed.) It also keeps the two indicators it replaced under `tests/baseline/`,
 so its migration differential stays runnable.
 
 Where a test genuinely cannot run offline, it is listed as **TRADINGVIEW MANUAL
@@ -105,8 +106,10 @@ design.
   chart before publishing.
 - Visual output (label placement, line styling) and alert firing cannot be
   verified locally.
-- **No CI.** The tests fetch candles from Binance's public API, which blocks the
-  US-based GitHub Actions runners. Run the tests locally.
+- **CI covers `btc-trading-assistant` only**, whose tests run offline on
+  synthetic data. The `session-highs-and-lows-indicator` tests fetch candles
+  from Binance's public API, which blocks the US-based GitHub Actions runners;
+  run those locally.
 
 ---
 
