@@ -303,11 +303,14 @@ export async function tieDifferential() {
   section('§26b EXACT TIES — the same differential on a 0.1 price grid');
 
   const coarse = generate({ priceDp: 1 }).rows.slice(-rows.length);
+  // Same one-closed-bar alignment as §26: this build's bar i against the
+  // baseline's bar i - 1, with the daily request lagged in the test build only.
   const [A, B] = await Promise.all([
-    run(coarse, { source: asMode(shortVolWin(withAdapters(BASE)), 'Debug') }),
+    run(coarse, { source: lagDaily(asMode(setConst(shortVolWin(withAdapters(BASE)), 'RVOL_MIN_DAYS', 5), 'Debug')) }),
     run(coarse, { source: asMode(shortVolWin(withAdapters(BASELINE)), 'Debug') }),
   ]);
-  const a5 = ser(A, 't_etf5d'), b5 = ser(B, 't_etf5d'), ap = ser(A, 't_etfP'), bp = ser(B, 't_etfP');
+  const prev = (x) => [NaN, ...x.slice(0, -1)];
+  const a5 = ser(A, 't_etf5d'), b5 = prev(ser(B, 't_etf5d')), ap = ser(A, 't_etfP'), bp = prev(ser(B, 't_etfP'));
 
   let sumRel = 0;
   for (let i = 0; i < coarse.length; i++) {
@@ -334,7 +337,7 @@ export async function tieDifferential() {
 
   let worstOther = 0, worstName = '';
   for (const h of BOUNDED.filter((x) => x !== 't_etfP')) {
-    const a = ser(A, h), b = ser(B, h);
+    const a = ser(A, h), b = prev(ser(B, h));
     for (let i = 0; i < coarse.length; i++) {
       if (eq(a[i], b[i]) || !Number.isFinite(a[i]) || !Number.isFinite(b[i])) continue;
       const rel = Math.abs(a[i] - b[i]) / Math.max(1e-12, Math.abs(b[i]));

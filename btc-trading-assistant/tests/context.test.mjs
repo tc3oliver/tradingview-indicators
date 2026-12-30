@@ -1,8 +1,8 @@
 // MARKET-CONTEXT CORRECTNESS — the last closed 4H bar, on every chart, measured
 // over windows that are lengths of time.
 //
-// Every candle here is SYNTHETIC and closed-form: a few sinusoids of the bar
-// index, no market data and no random numbers, so the file is its own fixture.
+// Every candle here is SYNTHETIC: the seeded generator in tests/fixtures, with
+// bars removed, repeated or altered per scenario. No market data is read.
 // Every expected value comes from an ORACLE below — plain JavaScript that looks
 // bars up by TIMESTAMP in a Map — and never from the script under test. The
 // oracle knows nothing about bar counts, buffers or request.security, which is
@@ -19,29 +19,17 @@ import {
   run, ser, eq, fin, check, note, section, results, CHART, ALT,
   BASE, RAW, asMode, setConst, readTable, bser, decode, buildSeries, enable, extMaster, wire,
 } from './harness.mjs';
+import { generate, START } from './fixtures/synthetic.mjs';
 
 const H4 = 14_400_000;
 const DAY = 86_400_000;
-const T0 = Date.UTC(2025, 0, 6);            // a Monday, 00:00 UTC
+const T0 = START;                            // 00:00 UTC, so bar 0 opens a day
 
 // ------------------------------------------------------------- the candles ---
-const wave = (j) => 60000 * (1 + 0.08 * Math.sin(j / 53) + 0.012 * Math.sin(j * 1.37) + 0.004 * Math.sin(j * 0.31 + 1));
-const candle = (i) => {
-  const close = wave(i), open = wave(i - 1);
-  const high = Math.max(open, close) * 1.003, low = Math.min(open, close) * 0.997;
-  // Volume carries a time-of-day shape (six slots a day) so a slot comparison
-  // that lands on the wrong slot is visibly wrong, not accidentally right.
-  const volume = 1000 * (1 + 0.5 * Math.sin((2 * Math.PI * (i % 6)) / 6)) * (1 + 0.35 * Math.sin(i * 0.9));
-  const k = 1 - 0.0004 + 0.0003 * Math.sin(i * 0.61);
-  const oi = 80000 * (1 + 0.03 * Math.sin(i / 17) + 0.006 * Math.sin(i * 2.3));
-  return {
-    t: T0 + i * H4, open, high, low, close, volume,
-    spotOpen: open * k, spotHigh: high * k, spotLow: low * k, spotClose: close * k,
-    spotVolume: 400 * (1 + 0.4 * Math.sin((2 * Math.PI * ((i + 2) % 6)) / 6)) * (1 + 0.3 * Math.sin(i * 1.3)),
-    oi, oiValue: oi * close,
-  };
-};
-const mk = (n) => Array.from({ length: n }, (_, i) => candle(i));
+// The seeded generator's own rows, taken from its first bar: always synthetic,
+// whatever BTC_DATA points the rest of the suite at.
+const GEN = generate().rows;
+const mk = (n) => GEN.slice(0, n).map((r) => ({ ...r }));
 const without = (rows, ...idx) => rows.filter((_, i) => !idx.includes(i));
 const patch = (rows, i, p) => rows.map((r, j) => (j === i ? { ...r, ...p } : r));
 
@@ -591,7 +579,40 @@ function sourceChecks() {
   check(!/barstate\.isconfirmed/.test(code.slice(code.indexOf('pushEvent(txt) =>'), code.indexOf('evCount = '))), 'context events do not wait for the chart bar to close — the context is already closed');
 }
 
-const GROUPS = [parityChecks, repaintChecks, windowChecks, slotChecks, syncChecks, normChecks, injectionChecks, sourceChecks];
+// ============================================================================
+// 9. EVERY TREND STATE, INCLUDING THE ONE THE DEFAULT WINDOW NEVER REACHES
+async function trendChecks() {
+  section('CONTEXT 9 — Strong downtrend (trendScore -2) is reached, is right, and is worded');
+
+  // The whole generated series: its first half holds a long decline that the
+  // suite's default window (the last 1,500 bars) starts too late to see.
+  const sc = await scene({ chart: GEN });
+  const score = sc.v('t_trendScore'), trSt = sc.v('t_trSt'), mom = sc.v('t_mom12w');
+  const refC = sc.v('t_refClose'), sma = sc.v('x_dSma200'), rT = sc.v('x_rT');
+  const ref = mapOf(GEN);
+  const seen = [...new Set(fin(score).map(Math.round))].sort((x, y) => x - y);
+  check([-2, -1, 0, 1, 2].every((v) => seen.includes(v)), `all five trend scores occur over ${GEN.length} bars (${seen.join(', ')})`);
+
+  const down = score.map((v, i) => i).filter((i) => score[i] === -2);
+  check(down.length > 50, `Strong downtrend holds on ${down.length} bars`);
+  // By definition: below the 200-day mean AND 12-week momentum negative...
+  check(down.every((i) => trSt[i] < 0 && mom[i] < 0), '...and on each of them the trend state is below and the 12-week momentum negative');
+  // ...and both of those are true of the data, by the timestamp oracle.
+  const wrong = down.filter((i) => !(O.mom(ref, rT[i] + H4) < 0 && refC[i] < O.sma(ref, rT[i] + H4) && near(sma[i], O.sma(ref, rT[i] + H4), 1e-7)));
+  check(wrong.length === 0, `...which the data confirms: the closed 4H bar is under the 200-day mean and the 84-day change is negative (${wrong.length} bars disagree)`);
+  // Never from one half of the definition alone.
+  const half = score.map((v, i) => i).filter((i) => score[i] !== -2 && trSt[i] < 0 && mom[i] < 0);
+  check(half.length === 0, `no bar that is below the mean with negative momentum reads anything else (${half.length})`);
+
+  // What the user reads, on a chart whose last bar is in that state.
+  const end = down.at(-1);
+  const at = await scene({ chart: GEN.slice(0, end + 1) });
+  check(at.v('t_trendScore').at(-1) === -2 && /Strong downtrend/.test(row(at.ctx, 'MARKET')), `Decision: MARKET reads Strong downtrend (${row(at.ctx, 'MARKET')})`);
+  const lower = await scene({ chart: GEN.slice(0, end + 1), parts: 4 });
+  check(/Strong downtrend/.test(row(lower.ctx, 'MARKET')), `...and the same on a 1H chart of the same moment (${row(lower.ctx, 'MARKET')})`);
+}
+
+const GROUPS = [parityChecks, repaintChecks, windowChecks, slotChecks, syncChecks, normChecks, injectionChecks, sourceChecks, trendChecks];
 // `only`: group numbers to run, for working on one group at a time.
 export async function contextChecks(only = []) {
   for (const [k, g] of GROUPS.entries()) if (only.length === 0 || only.includes(k + 1)) await g();
