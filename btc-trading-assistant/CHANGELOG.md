@@ -1,5 +1,62 @@
 # Changelog
 
+## Unreleased
+
+### Market data correctness
+
+The market context is now the same closed 4H state on a 5m, 15m, 1H and 4H
+chart at the same moment, and data that cannot support a reading says why
+instead of printing a normal-looking one.
+
+#### Changed
+
+- **A 4H chart reads the last completed 4H bar, like every other timeframe.**
+  It used to read the bar still forming, so the same moment showed one reading
+  on a 4H chart and another on a 15m chart, and the 4H one could change until
+  the bar closed. The chart-timeframe switch is gone, and with it seven of the
+  thirteen `request.security` calls: six remain, all `[1]` with
+  `lookahead_on`. **On a 4H chart every context reading is therefore one closed
+  bar later than before.** The daily reading is unchanged — it was already the
+  previous closed day.
+- **Windows are lengths of time, checked against bar timestamps.** `PRICE 24H`,
+  the OI changes, the 28-day slot comparison, the 30-day percentile and z-score
+  windows and the daily windows used to count bars back, so a missing bar made
+  a "24 hour" change span 28 hours without saying so. A window that cannot be
+  filled now reads `INSUFFICIENT SAMPLE` or `Not enough history`; it is never
+  stretched. A repeated bar is not counted twice, and a bar time earlier than
+  one already seen does not step the context.
+- **The 28-day slot comparison needs 21 of its 28 days, not 5.** Every weekday
+  is then represented at least three times. A bar with zero volume is not an
+  observation.
+- **Two feeds are compared only when they report the same 4H bar.** Premium,
+  participation, spot RVOL and the OI changes used to accept a feed one bar
+  behind, pairing prices or positions from different times. They now read
+  `TIME MISMATCH`, and a new Detailed row `Same 4H bar` states it.
+- **No z-score or percentile without variation.** With a standard deviation of
+  zero the z-score read 0 and the percentile 100. Both are now absent and the
+  row reads `NO VARIATION`.
+- **Each reason a reading is missing has its own words**: `STALE`, `DATA
+  UNAVAILABLE`, `UNIT MISMATCH`, `TIME MISMATCH`, `INSUFFICIENT SAMPLE`,
+  `NO VARIATION`, `NOT ENOUGH HISTORY`. The header reads `DATA DELAYED` when
+  the reference feed is one bar behind.
+- **External feeds are sampled at the 4H close.** Funding, ETF flow and
+  liquidations are taken from the last chart bar before the new 4H period
+  opened, so a closed context is not paired with a value from a bar still
+  forming.
+- **Context alerts fire when the closed bar first appears**, once per bar,
+  rather than at the close of the chart bar. The context is already closed, and
+  waiting would have delayed every alert on a 4H chart by four hours.
+
+#### Known limits
+
+- The volatility percentile needs 2,190 consecutive 4H bars. One missing bar
+  withholds it until the window is whole again.
+- External feeds carry no timestamp from their source. The panel can say a
+  value changed; it cannot say the value is the latest.
+- None of this has been run on TradingView. The offline runtime does no type
+  checking and differs from TradingView in how it serves a bar that one feed
+  lacks; `TRADINGVIEW-VALIDATION.md` items 51–62 list what to check live.
+
 ## 1.2.5
 
 Code hardening for the reported misalignment. v1.2.4 diagnosed it and changed no

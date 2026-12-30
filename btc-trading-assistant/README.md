@@ -83,7 +83,7 @@ the tool deciding where your idea is wrong.
 
 | Row | What it means | What it does **not** mean |
 |---|---|---|
-| `4H CONTEXT` header | Whether the four core feeds are healthy, and how long ago the 4H bar behind these readings closed. Below 4H the readings are the last **completed** 4H bar, held for the period, so they cannot repaint. | Not a live 4H reading on a 15m chart. The panel prints the age precisely so you cannot assume it refreshes. |
+| `4H CONTEXT` header | Whether the four core feeds are healthy, and how long ago the 4H bar behind these readings closed. On every timeframe, 4H included, the readings are the last **completed** 4H bar, held for the period, so they cannot repaint and are the same on a 5m, 15m, 1H and 4H chart. | Not a live 4H reading on a 15m chart. The panel prints the age precisely so you cannot assume it refreshes. |
 | `MARKET` | Where price sits relative to the confirmed daily 200MA, combined with the sign of 12-week momentum. | Not a forecast. "Strong uptrend" describes the past. |
 | `VOLATILITY` | How unusual current realised volatility is against its own history. | Not a risk instruction. |
 | `POSITIONING` | Whether the 24H open-interest change is unusual, and in which direction. Direction always comes from the raw sign. | Not bullish or bearish. Positions building is not a prediction. |
@@ -471,8 +471,9 @@ could move the t-statistic, but not by the factor of forty the edge would need.
 
 Other limitations worth knowing:
 
-- **Market context is 4H, always.** Below 4H it is the last completed 4H bar,
-  held for the period. The panel prints how long ago it closed.
+- **Market context is 4H, always, and always closed.** On every chart timeframe,
+  4H included, it is the last completed 4H bar, held for the period. The 4H bar
+  still forming is never read. The panel prints how long ago the bar closed.
 - **Context is BTC, always.** On a non-BTC chart the panel says so rather than
   silently adapting.
 - **A USD-notional open-interest feed is rejected outright.** Notional OI moves

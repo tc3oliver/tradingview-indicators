@@ -30,6 +30,27 @@
 // are ABSENT from this build by decision, not by accident, and are recorded as
 // removals in research/MIGRATION.md.
 
+// ONE CLOSED BAR LATER, AND NOTHING ELSE.
+// The baseline read the 4H bar its chart was still drawing. This build reads the
+// last 4H bar that has CLOSED, on every chart. So on a 4H chart its reading on
+// bar i is, by design, the baseline's reading on bar i - 1 — the same bar, seen
+// once it could no longer change. Every comparison below is therefore
+// new[i] against baseline[i - 1], and that equality over every field and every
+// bar IS the proof that one closed bar is the only difference.
+//
+// Three things are set up so that the comparison isolates that one change:
+//   - the daily request is NOT shifted by the contract (it was already the
+//     previous closed day). To line it up with a baseline one 4H bar back it is
+//     lagged one chart bar here, in the test build only; the shipped pairing is
+//     asserted on its own, unlagged, against the baseline's daily value.
+//   - the slot comparison's floor is put back to the baseline's 5 days. Raising
+//     it to 21 is a separate, deliberate change with its own tests.
+//   - realised volatility is now released once 30 real returns exist. The
+//     baseline released it one bar earlier, on a window that still held the zero
+//     its first bar contributes, and released its percentile before the window
+//     held a volatility on every bar. Those are the only values allowed to exist
+//     on one side and not the other, and they are listed bar by bar.
+
 // v1.1 NOTE — WHAT "IDENTICAL" MEANS ONCE COSTS EXIST.
 // The planner differential runs with "Include costs in position sizing" OFF,
 // where riskPerUnit collapses to the gross stop distance and the arithmetic is
@@ -86,17 +107,26 @@ export const withAdapters = (src) => {
 const shortVolWin = (src) =>
   /^VOL_PCT_WIN/m.test(src) ? setConst(src, 'VOL_PCT_WIN', 400) : setNum(src, 'Volatility percentile lookback', 400);
 
+// The daily values, one chart bar late. See the note at the top.
+const lagDaily = (src) => rewrite(src,
+  /\[dSma200, dMom12w, dT\] = (request\.security\([^\n]*\n[^\n]*\n)/,
+  '[dSma200_, dMom12w_, dT_] = $1dSma200 = dSma200_[1]\ndMom12w = dMom12w_[1]\ndT = dT_[1]\n', 'lag daily');
+
 // Values that never cross the offline runtime's rounding boundary in EITHER
 // build: computed inline on chart bars from request.security scalars, or
 // discrete by nature.
 const EXACT = [
-  't_refClose', 't_mom12w', 't_premium', 't_fundRaw', 't_liqBal',
+  't_refClose', 't_premium',
   't_trSt', 't_oi24St', 't_anomCount', 't_evCount', 't_evPush', 't_evDup',
 ];
 // Values that do cross it: computed inside a request.security context through a
 // user function, or read back out of a 4H buffer, or derived from one of those.
 const BOUNDED = [
   't_atr14', 't_rvol30', 't_volPct', 't_trendDist', 't_px24',
+  // These three were inline in the baseline. The daily momentum is now computed
+  // inside the daily context, and the adapter readings are the value sampled at
+  // the 4H close and held, which the offline runtime also rounds.
+  't_mom12w', 't_fundRaw', 't_liqBal',
   't_oiChg4', 't_oiChg24', 't_oiZ4', 't_oiZ24', 't_oiZ24s', 't_oiP4', 't_oiP24', 't_oiN24',
   't_premZ', 't_premP', 't_partRaw', 't_partZ', 't_partP',
   't_rvolSpot', 't_rvolSpotZ', 't_rvolSpotP', 't_rvolPerp', 't_rvolPerpZ', 't_rvolPerpP',
@@ -127,9 +157,12 @@ plot(array.get(a, array.size(a) - 1), "t_arr", display=display.none)
   check(rounds, `offline runtime rounds function returns and array reads (raw ${dp(raw)}dp -> fn ${dp(viaFn)}dp, array ${dp(viaArr)}dp)`);
   note('this is why the comparison below is split into EXACT and BOUNDED; TradingView does not do it');
 
-  const newSrc = asMode(shortVolWin(withAdapters(BASE)), 'Debug');
+  const shipped = asMode(setConst(shortVolWin(withAdapters(BASE)), 'RVOL_MIN_DAYS', 5), 'Debug');
+  const newSrc = lagDaily(shipped);
   const oldSrc = asMode(shortVolWin(withAdapters(BASELINE)), 'Debug');
-  const [A, B] = await Promise.all([run(rows, { source: newSrc }), run(rows, { source: oldSrc })]);
+  const [A, B, S] = await Promise.all([run(rows, { source: newSrc }), run(rows, { source: oldSrc }), run(rows, { source: shipped })]);
+  // new[i] is compared with baseline[i - 1] throughout.
+  const N = rows.length;
 
   // ---- 2. EXACT group ------------------------------------------------------
   let exactBad = 0;
@@ -137,27 +170,48 @@ plot(array.get(a, array.size(a) - 1), "t_arr", display=display.none)
   for (const h of EXACT) {
     const a = ser(A, h), b = ser(B, h);
     if (fin(a).length === 0) emptyExact.push(h);
-    for (let i = 0; i < Math.min(a.length, b.length); i++) if (!eq(a[i], b[i])) exactBad += 1;
+    for (let i = 1; i < N; i++) if (!eq(a[i], b[i - 1])) exactBad += 1;
   }
-  check(exactBad === 0, `${EXACT.length} inline / discrete measurements bit-identical to the baseline across ${rows.length} bars`);
+  check(exactBad === 0, `${EXACT.length} inline / discrete measurements bit-identical to the baseline's previous bar across ${N - 1} bars`);
+  // The expected difference, stated on the data: the baseline's reference close
+  // on bar i - 1 is that bar's own close, and so is this build's on bar i.
+  const rcA = ser(A, 't_refClose'), rcB = ser(B, 't_refClose');
+  let oneBar = 0;
+  for (let i = 1; i < N; i++) if (rcA[i] === rows[i - 1].close && rcB[i - 1] === rows[i - 1].close) oneBar += 1;
+  check(oneBar === N - 1, `the difference is exactly one closed bar: on bar i both builds' value is the close of bar i - 1, the baseline one bar earlier (${oneBar}/${N - 1})`);
+  // The daily value is NOT shifted: the shipped build pairs the closed 4H bar
+  // with the same previous closed day the baseline used on that chart bar.
+  const mS = ser(S, 't_mom12w'), mB = ser(B, 't_mom12w');
+  // Its arithmetic now runs inside the daily context, so it crosses the rounding
+  // boundary described at the top and is compared to within that rounding.
+  let dailySame = 0;
+  for (let i = 0; i < N; i++) if (eq(mS[i], mB[i]) || Math.abs(mS[i] - mB[i]) < 1e-9) dailySame += 1;
+  check(dailySame === N && fin(mS).length > 0, `the daily reading is unchanged bar for bar — still the previous closed day (${dailySame}/${N})`);
   check(emptyExact.length === 0, `every EXACT measurement carries data (empty: ${emptyExact.join(', ') || 'none'})`);
 
   // ---- 3. BOUNDED group ----------------------------------------------------
-  let worstName = '', worstRel = 0, worstBar = -1, structural = 0;
+  let worstName = '', worstRel = 0, worstBar = -1;
+  const structural = [];
   const emptyBounded = [];
   for (const h of BOUNDED) {
     const a = ser(A, h), b = ser(B, h);
     if (fin(a).length === 0) emptyBounded.push(h);
-    for (let i = 0; i < Math.min(a.length, b.length); i++) {
-      if (eq(a[i], b[i])) continue;
+    for (let i = 1; i < N; i++) {
+      if (eq(a[i], b[i - 1])) continue;
       // One side na and the other a number is STRUCTURAL — a different sample
       // set, a different guard, a different window. Rounding cannot produce it.
-      if (!Number.isFinite(a[i]) || !Number.isFinite(b[i])) { structural += 1; continue; }
-      const rel = Math.abs(a[i] - b[i]) / Math.max(1e-12, Math.abs(b[i]));
+      if (!Number.isFinite(a[i]) || !Number.isFinite(b[i - 1])) { structural.push(`${h}@${i - 1}`); continue; }
+      const rel = Math.abs(a[i] - b[i - 1]) / Math.max(1e-12, Math.abs(b[i - 1]));
       if (rel > worstRel) { worstRel = rel; worstName = h; worstBar = i; }
     }
   }
-  check(structural === 0, 'no BOUNDED measurement is defined on one build and undefined on the other');
+  // Baseline bar 29 is the first with 30 "returns", one of them the first bar's
+  // zero. Its percentile then appeared at bar 400, over a 400-bar window whose
+  // first 30 bars had no volatility at all; this build waits until all 400 hold
+  // one, which is bar 430 on its own clock (429 on the baseline's). Nothing else.
+  const allowed = ['t_rvol30@29', ...Array.from({ length: 30 }, (_, k) => `t_volPct@${400 + k}`)].join(' ');
+  check(structural.join(' ') === allowed,
+    `the only values defined on one build and not the other are the baseline's volatility over an unfilled window: 1 value and its first 30 percentiles (${structural.length} found${structural.join(' ') === allowed ? '' : ': ' + structural.slice(0, 8).join(' ')})`);
   check(emptyBounded.length === 0, `every BOUNDED measurement carries data (empty: ${emptyBounded.join(', ') || 'none'})`);
   // 1e-3 is not a tolerance chosen to make the test pass; it is the ceiling
   // above which a ten-decimal input perturbation could no longer explain the
@@ -177,13 +231,13 @@ plot(array.get(a, array.size(a) - 1), "t_arr", display=display.none)
   }
   let statBad = 0;
   for (const k of ['ref', 'spot', 'oi', 'daily', 'fd', 'et', 'lL', 'lS']) {
-    for (let i = 0; i < spB.length; i++) if (!eq(dA.stat[k][i], oldStat[k][i])) statBad += 1;
+    for (let i = 1; i < spB.length; i++) if (!eq(dA.stat[k][i], oldStat[k][i - 1])) statBad += 1;
   }
   check(statBad === 0, 'every feed status code identical (SOPR excluded — removed by decision)');
 
   let dirBad = 0, lvlBad = 0;
-  for (const k of Object.keys(dA.dir)) for (let i = 0; i < rows.length; i++) if (!eq(dA.dir[k][i], dB.dir[k][i])) dirBad += 1;
-  for (const k of Object.keys(dA.lvl)) for (let i = 0; i < rows.length; i++) if (!eq(dA.lvl[k][i], dB.lvl[k][i])) lvlBad += 1;
+  for (const k of Object.keys(dA.dir)) for (let i = 1; i < N; i++) if (!eq(dA.dir[k][i], dB.dir[k][i - 1])) dirBad += 1;
+  for (const k of Object.keys(dA.lvl)) for (let i = 1; i < N; i++) if (!eq(dA.lvl[k][i], dB.lvl[k][i - 1])) lvlBad += 1;
   check(dirBad === 0, 'every raw-value direction code identical (11 measures)');
   check(lvlBad === 0, 'every hysteresis intensity level identical (10 measures) — rounding moved no state');
 
@@ -192,16 +246,16 @@ plot(array.get(a, array.size(a) - 1), "t_arr", display=display.none)
   const bOld = ser(B, 't_boolPack');
   for (const [name, oldBit] of PAIRS) {
     const an = bser(A, name);
-    for (let i = 0; i < rows.length; i++) {
-      const bo = Number.isFinite(bOld[i]) ? ((Math.round(bOld[i]) & oldBit) ? 1 : 0) : NaN;
+    for (let i = 1; i < N; i++) {
+      const bo = Number.isFinite(bOld[i - 1]) ? ((Math.round(bOld[i - 1]) & oldBit) ? 1 : 0) : NaN;
       if (!eq(an[i], bo)) boolBad += 1;
     }
   }
   check(boolBad === 0, 'shared boolean state identical (tfOK, oiObs, partOK, oiOK, OI units guard, changed)');
 
   const evA = ser(A, 't_evPush').at(-1), duA = ser(A, 't_evDup').at(-1);
-  check(evA === ser(B, 't_evPush').at(-1) && duA === ser(B, 't_evDup').at(-1),
-    `event log identical: ${evA} accepted / ${duA} suppressed`);
+  check(evA === ser(B, 't_evPush').at(-2) && duA === ser(B, 't_evDup').at(-2),
+    `event log identical to the baseline's one bar earlier: ${evA} accepted / ${duA} suppressed`);
 
   // ---- 5. the Decision words are a relabelling, not a new state ------------
   const tsA = ser(A, 't_trendScore');
@@ -212,8 +266,9 @@ plot(array.get(a, array.size(a) - 1), "t_arr", display=display.none)
 
   // The context clock must tick once per chart bar at 4H, or the 4H differential
   // is comparing a frozen context against a live one and means nothing.
+  // ...from the second bar: the first has no closed 4H bar before it.
   const nc = bser(A, 'newCtx');
-  check(nc.every((v) => v === 1), `context clock stepped on all ${nc.length} bars at 4H (offset 0, so buffers track bar history exactly)`);
+  check(nc[0] === 0 && nc.slice(1).every((v) => v === 1), `context clock stepped on every bar that has a closed 4H bar before it (${nc.length - 1} of ${nc.length}), so buffers track bar history exactly`);
 }
 
 // ============================================================================
