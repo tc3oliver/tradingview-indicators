@@ -8,7 +8,7 @@
 // generated series can be committed, checksummed and reproduced by anyone.
 //
 // The rows have the shape tools/fetch-4h.mjs writes, so real data fetched
-// locally can stand in for them (see tests/README.md):
+// locally can stand in for them (README.md, "Tests"):
 //
 //   t                                     bar open time, ms, 4H grid, UTC
 //   open high low close volume            perpetual
@@ -54,7 +54,7 @@ export const SCHEDULE = [
   { name: 'range-volatile', bars: 200, drift: 0,       vol: 0.0120 },
   { name: 'up-quiet',       bars: 300, drift: 0.0009,  vol: 0.0045 },
   { name: 'range-quiet',    bars: 150, drift: 0,       vol: 0.0040 },
-  { name: 'up-volatile',    bars: 150, drift: 0.0012,  vol: 0.0130 },
+  { name: 'up-volatile',    bars: 150, drift: 0.0025,  vol: 0.0130 },
 ];
 export const BARS = SCHEDULE.reduce((s, x) => s + x.bars, 0); // 3,000
 
@@ -129,11 +129,14 @@ export function generate({ seed = SEED, start = START } = {}) {
       if (settles) funding = clamp(0.0001 + 0.6 * (prems[0] + prems[1]) / 2, -0.00075, 0.00075);
       prems[0] = prems[1]; prems[1] = premClose;
 
-      const o = round(open, 1), c = round(close, 1);
+      // Two decimals, not the 0.1 a perpetual really ticks in: on a coarse grid
+      // two multi-bar price changes are regularly EQUAL to the last digit, and
+      // a rank over a window then turns on float noise instead of on the data.
+      const o = round(open, 2), c = round(close, 2);
       const so = round(open / (1 + premOpen), 2), sc = round(close / (1 + premClose), 2);
       rows.push({
         t,
-        open: o, high: Math.max(round(high, 1), o, c), low: Math.min(round(low, 1), o, c), close: c,
+        open: o, high: Math.max(round(high, 2), o, c), low: Math.min(round(low, 2), o, c), close: c,
         volume: round(volume, 3),
         spotOpen: so,
         spotHigh: Math.max(round(high / (1 + premMid), 2), so, sc),
