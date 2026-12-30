@@ -845,7 +845,7 @@ export async function alertChecks() {
     'by default a level is judged on the confirmed bar; judging the forming bar is an explicit choice');
 
   // The 4H context alerts keep v1.0's timing; one call now lists every event of the bar.
-  check(/alert\(array\.join\(barAll, " \+ "\), alert\.freq_once_per_bar_close\)/.test(RAW), 'the confirmed 4H context alerts are still sent at the bar close');
+  check(/alert\(array\.join\(barAll, " \+ "\), alert\.freq_all\)/.test(RAW) && /^conf = newCtx and barstate\.isconfirmed$/m.test(RAW), 'the confirmed 4H context alerts are still sent at the bar close');
 }
 
 // ---------------------------------------------------------------------------

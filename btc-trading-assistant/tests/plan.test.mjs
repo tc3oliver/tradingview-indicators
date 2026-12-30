@@ -1155,14 +1155,17 @@ export async function planRerunChecks() {
   }
 
   // MARKET ALERTS. One closing update makes one call to alert(), so running it again
-  // must not make another. An event is put in by hand, and the call's own frequency
-  // limit is lifted: the offline runtime would hide a second call behind it.
+  // must not make another. An event is put in by hand; the call keeps the frequency the
+  // script gives it, which must be freq_all: under any other, the offline runtime hides a
+  // second call and TradingView's choice between the two executions is not known.
   {
-    const probe = (x) => rewrite(rewrite(x, /^    \/\/ --- data health ---$/m, '    fire("PROBE")', 'market event'), /barAll, " \+ "\), alert\.freq_once_per_bar_close/, 'barAll, " + "), alert.freq_all', 'market alert frequency');
+    const probe = (x) => rewrite(x, /^    \/\/ --- data health ---$/m, '    fire("PROBE")', 'market event');
     const b = [60000, 60050, 59950, 60000], slot = Math.floor(Date.now() / H4) * H4, at = (k) => mk([b], slot + k * H4)[0];
     const c = await runLive([...mk(H, slot - H.length * H4), at(0)], [{ row: at(0) }, ...Array(3).fill({ row: at(0), confirmed: true }), { row: at(1), isnew: true }, ...Array(2).fill({ row: at(1), confirmed: true })], { source: probe(build({})), closes: 1 });
     const n = c.sent.map((m) => m.filter((x) => /PROBE/.test(x)).length).join();
     check(n === '0,1,0,0,0,1,0', `market alert: one call per closed bar, however often its closing update runs (${n})`);
+    const freq = [...new Set(c.alerts.filter((x) => /PROBE/.test(x.message)).map((x) => x.freq))].join();
+    check(freq === 'alert.freq_all', `market alert: sent with alert.freq_all, so no frequency limit decides which closing execution counts (${freq})`);
   }
   await settleV8();
 }

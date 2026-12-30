@@ -225,6 +225,10 @@ const onceAndTwice = async (go) => {
   const [one, two] = [await go(1), await go(2)], a = stateOf(one), b = stateOf(two);
   const bad = Object.keys(a).filter((k) => a[k] !== b[k]);
   twice.runs += 1;
+  // Any other frequency makes the offline runtime drop the second call, so the two runs
+  // would agree whatever the script does. What TradingView does with it is not known.
+  const limited = [...new Set(two.alerts.map((x) => x.freq))].filter((f) => f !== 'alert.freq_all');
+  if (limited.length) twice.differ.push(`run ${twice.runs}: sent with ${limited.join(', ')}`);
   if (bad.length) twice.differ.push(`run ${twice.runs}: ${bad.map((k) => `${k} ${a[k].slice(0, 160)} / ${b[k].slice(0, 160)}`).join('; ')}`);
   return two;
 };
@@ -241,9 +245,7 @@ const runOnce = async (src, opts) => {
   const p = new PineTS(makeProvider(byTf, opts), opts.chart ?? CHART, opts.tf ?? '240', src.length);
   if (opts.alertMode) p.setAlertMode(opts.alertMode);
   if (!opts.closes) return p.run(opts.source ?? BASE);
-  // The runtime keeps freq_once_per_bar_close to one message by itself. Whether
-  // TradingView does across two executions is not known, so the calls are counted.
-  const source = (opts.source ?? BASE).replace('alert.freq_once_per_bar_close)', 'alert.freq_all)');
+  const source = opts.source ?? BASE;
   const held = keepVarip(p, source), execute = p._executeIterations.bind(p), init = p._initializeContext.bind(p);
   p._initializeContext = (...a) => { const c = init(...a); Object.defineProperty(c.pine.barstate, 'isrealtime', { get: () => true }); return c; };
   p._executeIterations = async (c, code, from, to) => {

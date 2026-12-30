@@ -7,7 +7,7 @@ import { once } from 'node:events';
 // parent waits this long and ends the process itself.
 export const EXIT_GRACE_MS = 60_000;
 // A section that never reports is ended after this long and fails. The slowest one
-// takes 6 minutes on the CI runner.
+// takes about 7 minutes on the CI runner.
 export const SECTION_LIMIT_MS = 10 * 60_000;
 
 const complete = (m) => Number.isInteger(m?.pass) && Number.isInteger(m?.fail)

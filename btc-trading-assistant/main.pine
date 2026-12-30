@@ -1266,8 +1266,10 @@ pushEvent(txt) =>
 // bar to arrive, and the alert is built from the same final values the event list
 // keeps. The price is one chart bar of delay: minutes below 4H, four hours on a
 // 4H chart.
-// TO BE TESTED LIVE: what alert.freq_once_per_bar_close does with several calls on
-// a bar's last update is not documented, so nothing here relies on it.
+// alert.freq_all, not freq_once_per_bar_close: a running alert was measured executing
+// the close of a bar twice, and which of the two executions that frequency listens to
+// is not documented. barstate.isconfirmed keeps the call to the close and mktSentT to
+// once per bar.
 TS_DOWN = "data became STALE"
 TS_UP   = "data available again"
 barFail = array.new_string(0)
@@ -1330,7 +1332,7 @@ if conf
     if array.size(barAll) > 0 and time > mktSentT
         if barstate.isrealtime
             mktSentT := time
-        alert(array.join(barAll, " + "), alert.freq_once_per_bar_close)
+        alert(array.join(barAll, " + "), alert.freq_all)
 
 // The trackers are advanced AFTER the events that read them, so a transition is
 // compared against the state it actually came from — and only by a bar that has
