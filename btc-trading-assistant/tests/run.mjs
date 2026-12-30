@@ -1,6 +1,6 @@
 import { results } from './harness.mjs';
 import { datasetChecks } from './dataset.test.mjs';
-import { differential, plannerDifferential } from './differential.test.mjs';
+import { differential, tieDifferential, plannerDifferential } from './differential.test.mjs';
 import {
   sourceChecks, timeframeChecks, independenceChecks, dataHonestyChecks,
   semanticChecks, panelChecks, paletteChecks, instrumentChecks,
@@ -17,6 +17,7 @@ console.log('='.repeat(94));
 await datasetChecks();
 await sourceChecks();
 await differential();
+await tieDifferential();
 await plannerDifferential();
 await timeframeChecks();
 await independenceChecks();

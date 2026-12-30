@@ -43,6 +43,7 @@ import {
   rows, run, ser, eq, check, note, section, fin, ENTRY, STOP, DIST,
   BASE, BASELINE, BASELINE_PLANNER, rewrite, enable, extMaster, wire, asMode, setConst, decode, unpack, bser,
 } from './harness.mjs';
+import { generate } from './fixtures/synthetic.mjs';
 
 // ---------------------------------------------------------------- helpers ---
 const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -64,7 +65,7 @@ const LIQL = 'extLiqL    = math.abs(close - close[1]) * volume';
 const LIQS = 'extLiqS    = math.abs(high - low) * volume * 0.7';
 const FUND = 'extFunding = (close - ta.sma(close, 20)) / ta.sma(close, 20) * 0.05';
 const ETF  = 'extEtf     = (close - close[1]) * 100.0';
-const withAdapters = (src) => {
+export const withAdapters = (src) => {
   // extMaster is v1.1's master switch and is absent from the baselines, which
   // had no such thing; it is a no-op there by design.
   let x = extMaster(setBool(src, '  Long and short liquidations share one source and unit', true));
@@ -213,6 +214,79 @@ plot(array.get(a, array.size(a) - 1), "t_arr", display=display.none)
   // is comparing a frozen context against a live one and means nothing.
   const nc = bser(A, 'newCtx');
   check(nc.every((v) => v === 1), `context clock stepped on all ${nc.length} bars at 4H (offset 0, so buffers track bar history exactly)`);
+}
+
+// ============================================================================
+// EXACT TIES ON A REAL TICK GRID. The committed dataset prices to 0.01. A
+// BTCUSDT perpetual ticks in 0.1, and on a 0.1 grid the differential above
+// fails its BOUNDED check: t_etfP differs by 8e-3 relative on two bars of
+// 1,500. This section rebuilds that data and pins down what the difference is,
+// so it is on the record instead of being avoided by a choice of grid.
+//
+// What it is: the stand-in ETF adapter is (close - close[1]) * 100, so on a 0.1
+// grid every 5-session flow sum is mathematically a multiple of 10, and two of
+// them inside one 180-bar window are sometimes EXACTLY equal. In float64 each
+// carries a residue around 1e-10 (visible in BOTH builds), and validNorm ranks
+// with `v <= cur`, so whether the equal sample is counted is decided by that
+// residue. The two builds reach the sum by different routes — the new one
+// through a buffer and a function return, which the offline runtime also
+// rounds to ten decimals — so their residues differ and the rank lands one
+// place apart, in either direction.
+//
+// Verdict: not a difference in the indicator's arithmetic between the two
+// builds — the sums agree to 1e-12 and nothing but a tie moves. It is the
+// comparison (a relative bound assumes a continuous quantity; a rank moves in
+// steps of 1/(n-1)) meeting the runtime's rounding. NOT DETERMINED offline:
+// whether the two builds also split a tie differently on TradingView, where
+// nothing is rounded but the two routes still sum in a different order. The
+// product-side fact that survives either way is small and real: at an exact tie
+// the printed percentile is good to one rank (0.56 points on a full window),
+// not better. It takes a feed whose values are exactly equal on paper but not
+// exactly representable: decimals on a grid, as the stand-in adapter is. A
+// feed in whole units sums exactly and cannot do this.
+export async function tieDifferential() {
+  section('§26b EXACT TIES — the same differential on a 0.1 price grid');
+
+  const coarse = generate({ priceDp: 1 }).rows.slice(-rows.length);
+  const [A, B] = await Promise.all([
+    run(coarse, { source: asMode(shortVolWin(withAdapters(BASE)), 'Debug') }),
+    run(coarse, { source: asMode(shortVolWin(withAdapters(BASELINE)), 'Debug') }),
+  ]);
+  const a5 = ser(A, 't_etf5d'), b5 = ser(B, 't_etf5d'), ap = ser(A, 't_etfP'), bp = ser(B, 't_etfP');
+
+  let sumRel = 0;
+  for (let i = 0; i < coarse.length; i++) {
+    if (Number.isFinite(a5[i]) && Number.isFinite(b5[i]) && b5[i] !== 0) sumRel = Math.max(sumRel, Math.abs(a5[i] - b5[i]) / Math.abs(b5[i]));
+  }
+  check(sumRel < 1e-9, `the 5-session flow sum itself agrees between the builds to ${sumRel.toExponential(1)} relative — float residue, nothing more`);
+
+  const split = coarse.map((r, i) => i).filter((i) => Number.isFinite(ap[i]) && Number.isFinite(bp[i]) && ap[i] !== bp[i]);
+  check(split.length > 0, `CURRENT BEHAVIOUR: the percentile differs between the builds on ${split.length} of ${coarse.length} bars (${split.join(', ')})`);
+  // One rank is 100 / (n - 1) for the n valid samples in the window.
+  const oneRank = (i) => { const k = 100 / Math.abs(ap[i] - bp[i]); return k >= 29 && k <= 179.5 && Math.abs(k - Math.round(k)) < 1e-4; };
+  check(split.every(oneRank), `...by exactly one rank each time (${split.map((i) => Math.abs(ap[i] - bp[i]).toFixed(2)).join(', ')} percentile points)`);
+  // An exact tie: the current sum is a multiple of 10 to within float residue,
+  // and so is an earlier sample in the same window, at the same multiple.
+  const tied = (i) => {
+    const v = Math.round(a5[i] / 10) * 10;
+    if (Math.abs(a5[i] - v) > 1e-6) return false;
+    for (let j = Math.max(0, i - 179); j < i; j++) if (Math.abs(a5[j] - v) < 1e-6) return true;
+    return false;
+  };
+  check(split.every(tied), '...and every one of those bars has an earlier sample in its window that is mathematically EQUAL to the current one');
+  check(split.some((i) => ap[i] > bp[i]) && split.some((i) => ap[i] < bp[i]),
+    '...with the new build one rank above the baseline on one bar and one below on another: noise at a tie, not a bias');
+
+  let worstOther = 0, worstName = '';
+  for (const h of BOUNDED.filter((x) => x !== 't_etfP')) {
+    const a = ser(A, h), b = ser(B, h);
+    for (let i = 0; i < coarse.length; i++) {
+      if (eq(a[i], b[i]) || !Number.isFinite(a[i]) || !Number.isFinite(b[i])) continue;
+      const rel = Math.abs(a[i] - b[i]) / Math.max(1e-12, Math.abs(b[i]));
+      if (rel > worstOther) { worstOther = rel; worstName = h; }
+    }
+  }
+  check(worstOther < 1e-3, `no other BOUNDED measurement is affected on this grid — worst ${worstOther.toExponential(2)} relative (${worstName || 'none'})`);
 }
 
 // ============================================================================

@@ -83,7 +83,7 @@ const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
 // Returns { rows, segments, gaps }. `segments` are [from, to) bar indices into
 // `rows`, so a test can ask for "a quiet down-trend" by name instead of by
 // eyeballing a chart; `gaps` are the indices of the bars that open on a gap.
-export function generate({ seed = SEED, start = START } = {}) {
+export function generate({ seed = SEED, start = START, priceDp = 2 } = {}) {
   const u = prng(seed);
   // Sum of twelve uniforms: a unit normal without a transcendental function.
   const g = () => { let s = -6; for (let i = 0; i < 12; i++) s += u(); return s; };
@@ -129,14 +129,15 @@ export function generate({ seed = SEED, start = START } = {}) {
       if (settles) funding = clamp(0.0001 + 0.6 * (prems[0] + prems[1]) / 2, -0.00075, 0.00075);
       prems[0] = prems[1]; prems[1] = premClose;
 
-      // Two decimals, not the 0.1 a perpetual really ticks in: on a coarse grid
-      // two multi-bar price changes are regularly EQUAL to the last digit, and
-      // a rank over a window then turns on float noise instead of on the data.
-      const o = round(open, 2), c = round(close, 2);
+      // Two decimals by default, not the 0.1 a perpetual really ticks in: on a
+      // coarse grid two multi-bar price changes are regularly EQUAL to the last
+      // digit, and a rank over a window then turns on float noise instead of on
+      // the data. `priceDp: 1` builds that case on purpose (see tieDifferential).
+      const o = round(open, priceDp), c = round(close, priceDp);
       const so = round(open / (1 + premOpen), 2), sc = round(close / (1 + premClose), 2);
       rows.push({
         t,
-        open: o, high: Math.max(round(high, 2), o, c), low: Math.min(round(low, 2), o, c), close: c,
+        open: o, high: Math.max(round(high, priceDp), o, c), low: Math.min(round(low, priceDp), o, c), close: c,
         volume: round(volume, 3),
         spotOpen: so,
         spotHigh: Math.max(round(high / (1 + premMid), 2), so, sc),
