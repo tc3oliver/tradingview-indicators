@@ -13,7 +13,7 @@
 // definition of the quantity — a simulated exit, a rounding rule — never by
 // reading back an intermediate value of the script under test.
 
-import { run, runLive, ser, bser, check, note, section, readTable, RAW, rows, extMaster, enable, wire, asMode } from './harness.mjs';
+import { run, runLive, ser, bser, check, note, section, readTable, RAW, rows } from './harness.mjs';
 import { plan } from './main.test.mjs';
 
 // ------------------------------------------------------------------ bars ----
@@ -28,6 +28,8 @@ const mk = (ohlc, t0 = T0) => ohlc.map(([o, h, l, c], i) => ({
 // A quiet bar around p: range p±r, closing at p. ATR(14) needs a few of these.
 const flat = (p, n, r = 50) => Array.from({ length: n }, () => [p, p + r, p - r, p]);
 const WARM = 20;
+// The panel's last row on every screen.
+const STATEMENT = 'NO VALIDATED ENTRY SIGNAL · you choose direction and stop';
 
 // ------------------------------------------------------- source helpers -----
 // Lenient on purpose: an input that does not exist is left alone, so this file
@@ -135,83 +137,81 @@ function truth(o, close) {
 // Returning to the event loop for a moment lets the pending collection run.
 const settleV8 = () => new Promise((r) => setTimeout(r, 1000));
 
-export async function planChecks() {
-  // FIRST, WHILE THE PROCESS IS NEW. The two runs on the long series cost about
-  // 100 MB each in a fresh process and several gigabytes after the hundred
-  // and more short runs below, in a runtime that never gives memory back — enough for a
-  // hosted Linux runner to kill the whole test step.
-  section('PANEL — the plan block does not grow the table');
+// In its own process, first and alone: these runs on the long series cost about 100 MB
+// each when it is new, and the runtime gets slower with everything it has already run.
+export async function planScreenChecks() {
+  section('PANEL — every screen fits its table and ends with the statement');
   // The panel is a table declared with TBL_ROWS rows; a row written past the end
-  // is silently dropped, and the first to go is the closing disclaimer. Measured
-  // on the committed dataset at its busiest bar, with a full plan, margin and
-  // alerts on and every warning showing.
-  //
-  // Detailed must fit. Debug with all four adapters already ran to 81 rows before
-  // the position and alert fields existed — a standing overflow that is not this
-  // change's to fix — so it is held at 81: a row added to the plan block from now
-  // on fails here instead of pushing more of the panel off the end.
+  // is silently dropped, and the first to go is the statement. Measured on the
+  // committed dataset at its busiest bar, on every screen, with no plan and with a
+  // full plan in each stage: margin and alerts on, and every warning that can be
+  // true at once.
   {
-    const TBL = +RAW.match(/^TBL_ROWS = (\d+)$/m)[1], DEBUG_BEFORE = 81;
+    const TBL = +RAW.match(/^TBL_ROWS = (\d+)$/m)[1];
     // THE BUSIEST BAR, BY INDEX. Found by scanning the anomaly count over all
-    // 1,500 bars of the dataset: bar 415 has the most (6), with a "what changed"
-    // block and 5 events. It is named rather than searched for on every run
-    // because the search is a full-length run that costs gigabytes in a runtime
-    // that never gives memory back, and the dataset cannot drift under the index:
-    // the harness refuses to load it if its checksum changes. The anomaly count is
-    // asserted below, so a regenerated dataset fails here and asks for a new scan.
-    // With the four adapters wired in, that bar carries 10.
-    const BUSY = 415, BUSY_ANOM = 10;
+    // 1,500 bars of the dataset: bar 415 has the most (6, all the measures there
+    // are), with a "what changed" line and 5 events, two of them one line on the
+    // panel; the line that leaves free is counted below as if it were used. It is named rather than
+    // searched for on every run because the search is a full-length run that costs
+    // gigabytes in a runtime that never gives memory back, and the dataset cannot
+    // drift under the index: the harness refuses to load it if its checksum
+    // changes. The anomaly count is asserted below, so a regenerated dataset fails
+    // here and asks for a new scan.
+    const BUSY = 415, BUSY_ANOM = 6;
     const data = rows.slice(0, BUSY + 1), px = data.at(-1).close;
-    const adapters = (src) => {
-      let w = extMaster(bool(src, '  Long and short liquidations share one source and unit', true));
-      for (const l of ['long-liquidation', 'short-liquidation', 'funding', 'ETF flow']) w = enable(w, l);
-      w = wire(w, 'Long liquidations', 'extLiqL    = math.abs(close - close[1]) * volume');
-      w = wire(w, 'Short liquidations', 'extLiqS    = math.abs(high - low) * volume * 0.7');
-      w = wire(w, 'Aggregated funding rate', 'extFunding = (close - ta.sma(close, 20)) / ta.sma(close, 20) * 0.05');
-      return wire(w, 'US spot BTC ETF net flow', 'extEtf     = (close - close[1]) * 100.0');
-    };
     // Only two series are needed, so the eighty-odd observation hooks are left
-    // off: every plotted series is held for every bar.
-    const lean = (src) => src.slice(0, src.indexOf('// ===================== INSTRUMENTATION'))
-      + '\nplot(rowsUsed, "t_rowsUsed", display = display.none)\nplot(anomCount, "t_anomCount", display = display.none)\n';
+    // off: every plotted series is held for every bar. The short daily windows make
+    // the daily feed usable, which is what brings the WATCH line out.
+    const lean = (src) => line(line(src.slice(0, src.indexOf('// ===================== INSTRUMENTATION'))
+      + '\nplot(rowsUsed, "t_rowsUsed", display = display.none)\nplot(anomCount, "t_anomCount", display = display.none)\n', 'D_MA_LEN', '12'), 'D_MOM_DAYS', '9');
     // Price is below the stop: through the stop, through at load, stop beyond liquidation.
-    const ACTIVE = { entry: Math.round(px * 1.05), stop: Math.round(px * 1.02), curStop: Math.round(px * 1.03), stage: 'Active', target: Math.round(px * 1.2), alerts: true, alertR: true, posLev: 125 };
-    const used = {};
-    for (const mode of ['Detailed', 'Debug']) {
-      const c = await run(data, { source: asMode(lean(adapters(build(ACTIVE))), mode) });
-      used[mode] = ser(c, 't_rowsUsed').at(-1);
-      if (mode === 'Detailed') {
-        check(ser(c, 't_anomCount').at(-1) === BUSY_ANOM, `measured on the dataset's busiest bar (${ser(c, 't_anomCount').at(-1)} anomalies at index ${BUSY}, adapters on)`);
+    const all = { nonBtc: true, target: Math.round(px * 1.2), alerts: true, alertR: true, posLev: 125 };
+    const ACTIVE = { ...all, entry: Math.round(px * 1.05), stop: Math.round(px * 1.02), curStop: Math.round(px * 1.03), stage: 'Active' };
+    const PLANNING = { ...all, entry: Math.round(px * 1.05), stop: Math.round(px * 1.02), eq: 100, lev: 0.1, risk: 10, step: 1 };
+    const MAX = { Decision: 12, 'Market detail': 35, 'Plan detail': 35, Diagnostics: 35 };
+    for (const [stage, o, warnings] of [['no plan', { nonBtc: true, nonStd: true }, 2], ['PLANNING', PLANNING, 5], ['ACTIVE', ACTIVE, 4]]) for (const mode of Object.keys(MAX)) {
+      let src = lean(build({ ...o, mode }));
+      if (stage === 'no plan') src = bool(src, 'Enable trade plan', false);
+      const c = await run(data, { source: src }), t = readTable(c), n = ser(c, 't_rowsUsed').at(-1);
+      const top = t.findIndex((l) => /^BTC 4H CONTEXT|^(LONG|SHORT) · /.test(l));
+      const free = mode === 'Market detail' ? 5 - t.filter((l) => /^EVENT · /.test(l)).length : 0, body = n - top + free;
+      check(n + free < TBL && t.length === n && t.at(-1) === STATEMENT && top === warnings && body <= (stage === 'no plan' && mode === 'Decision' ? 7 : MAX[mode]),
+        `${mode}, ${stage}, busiest bar: at most ${body} rows and ${top} warnings above them, ${n + free} of the table's ${TBL}, and the last is the statement`);
+      if (mode === 'Market detail') check(ser(c, 't_anomCount').at(-1) === BUSY_ANOM && t.some((l) => /^WATCH · /.test(l)) && t.some((l) => /^UNUSUAL NOW: 6 · /.test(l)) && t.some((l) => /^WHAT CHANGED · /.test(l)) && free <= 1,
+        `...measured with everything Market detail can show at once: ${BUSY_ANOM} anomalies, a WATCH line, a change and events`);
+      if (mode === 'Plan detail' && stage === 'ACTIVE') {
         const p = panel(c);
         check(/STOP \| initial [\d,.]+ +· +current [\d,.]+/.test(p) && /INITIAL RISK \|[^|]*at stop now/.test(p) && /LIVE \| [^|]*net [^|]*gross/.test(p) && /STOP BLOCKED BY LIQ/.test(p) && /THROUGH STOP AT LOAD/.test(p) && /stop THROUGH by/.test(p),
-          'Detailed ACTIVE: initial and current stop each labelled, initial risk and at-stop-now each labelled, and the liquidation, through-stop and through-at-load warnings all still present');
+          'Plan detail ACTIVE: initial and current stop each labelled, initial risk and at-stop-now each labelled, and the liquidation, through-stop and through-at-load warnings all still present');
       }
     }
-    check(used.Detailed <= TBL, `ACTIVE, everything on, busiest bar: Detailed uses ${used.Detailed} of ${TBL} table rows`);
-    check(used.Debug <= DEBUG_BEFORE, `ACTIVE, everything on, busiest bar: Debug uses ${used.Debug} rows — no more than the ${DEBUG_BEFORE} it used before the plan block changed`);
+  }
+}
 
+export async function planChecks() {
+  section('PANEL — the plan block does not grow the table');
+  {
     // THE PLAN BLOCK ITSELF, on hand-written bars where a run costs nothing: the
-    // rows a full plan adds over "no plan". It was twelve before the position and
-    // alert fields existed, and what surrounds it does not depend on the plan, so
-    // holding it at twelve in both stages is what keeps the totals above where
-    // they are. Planning is measured here rather than on the long series.
+    // rows a full plan adds over "no plan", warnings aside. It was twelve before the
+    // position and alert fields existed, and stays there.
     const PLAN_BLOCK_BEFORE = 12;
     const SHORT = {
       'ACTIVE': { entry: 1050, stop: 1020, curStop: 1030, stage: 'Active', target: 1200, alerts: true, alertR: true, posLev: 125 },
       'PLANNING, size capped': { entry: 990, stop: 989, eq: 100000, risk: 5, lev: 1, alerts: true, alertR: true, posLev: 125 },
     };
-    for (const [name, o] of Object.entries(SHORT)) for (const mode of ['Detailed', 'Debug']) {
+    for (const [name, o] of Object.entries(SHORT)) for (const mode of ['Plan detail', 'Market detail', 'Diagnostics']) {
       const on = await go(flat(1000, WARM), { ...o, mode });
       const off = await run(mk(flat(1000, WARM)), { source: bool(build({ ...o, mode }), 'Enable trade plan', false) });
-      const d = last(on, 't_rowsUsed') - last(off, 't_rowsUsed');
-      check(d <= PLAN_BLOCK_BEFORE, `${name}, margin and alerts on, ${mode}: the plan adds ${d} rows over no plan — no more than the ${PLAN_BLOCK_BEFORE} it added before`);
-      if (mode === 'Detailed' && name !== 'ACTIVE') check(/REQUIRED LEVERAGE \|[^|]*margin [^|]*est\. liq/.test(panel(on)) && /SIZE CAPPED/.test(panel(on)) && /RECREATE ALERT IF EDITED/.test(panel(on)),
-        'Detailed PLANNING: margin and liquidation ride on the leverage row; the cap and the recreate-the-alert reminder are still shown');
+      const body = (c) => { const t = readTable(c); return t.length - t.findIndex((l) => l.startsWith('BTC 4H CONTEXT')); };
+      const d = body(on) - body(off), most = mode === 'Plan detail' ? PLAN_BLOCK_BEFORE : 0;
+      check(d <= most, `${name}, margin and alerts on, ${mode}: the plan adds ${d} rows over no plan — no more than ${most}`);
+      if (mode === 'Plan detail' && name !== 'ACTIVE') check(/REQUIRED LEVERAGE \|[^|]*margin [^|]*est\. liq/.test(panel(on)) && /SIZE CAPPED/.test(panel(on)) && /RECREATE ALERT IF EDITED/.test(panel(on)),
+        'Plan detail PLANNING: margin and liquidation ride on the leverage row; the cap and the recreate-the-alert reminder are still shown');
     }
-    const unmoved = await go(flat(1000, WARM), { entry: 1000, stop: 950, stage: 'Active', mode: 'Detailed' });
-    check(/STOP \| 950/.test(panel(unmoved)) && !/current/.test(panel(unmoved)) && /AT INITIAL/.test(panel(unmoved)), 'Detailed: an unmoved stop is one price, marked AT INITIAL — not two stops');
-    const tiny = await go(flat(60000, WARM, 300), { entry: 60000, stop: 58000, eq: 100, risk: 1, minQty: 0.001, mode: 'Detailed' });
-    check(/SIZE \| cannot be ordered/.test(panel(tiny)) && /BELOW MIN ORDER/.test(panel(tiny)), 'Detailed: a size below the minimum is still said to be unorderable');
+    const unmoved = await go(flat(1000, WARM), { entry: 1000, stop: 950, stage: 'Active', mode: 'Plan detail' });
+    check(/STOP \| 950/.test(panel(unmoved)) && !/current/.test(panel(unmoved)) && /AT INITIAL/.test(panel(unmoved)), 'Plan detail: an unmoved stop is one price, marked AT INITIAL — not two stops');
+    const tiny = await go(flat(60000, WARM, 300), { entry: 60000, stop: 58000, eq: 100, risk: 1, minQty: 0.001, mode: 'Plan detail' });
+    check(/SIZE \| cannot be ordered/.test(panel(tiny)) && /BELOW MIN ORDER/.test(panel(tiny)), 'Plan detail: a size below the minimum is still said to be unorderable');
   }
 
   section('PLAN / ALERTS — trade plan and alert behaviour');
@@ -460,7 +460,7 @@ export async function planChecks() {
       ['target on the wrong side', { entry: 1000, stop: 950, target: 900 }],
       ['step larger than the size', { entry: 1000, stop: 950, step: 1000 }],
     ];
-    for (const mode of ['Decision', 'Detailed']) for (const [why, o] of EXT) {
+    for (const mode of ['Decision', 'Plan detail']) for (const [why, o] of EXT) {
       let p = '', q = NaN, err = '';
       try { const c = await go([...flat(1000, WARM), [1000, 1010, 990, 1005]], { ...o, mode, alerts: true }); p = panel(c); q = last(c, 't_qty'); } catch (e) { err = String(e.message ?? e); }
       const ugly = /NaN|Infinity|∞|undefined/.test(p) || /(POSITION|SIZE) \|[^|]*-\d/.test(p);
@@ -561,7 +561,7 @@ export async function planAlertChecks() {
 
     // ...and no quantity comes from a synthetic price: the market price as entry, or an
     // ATR stop. Both levels typed is the one way to size there (checked above).
-    for (const dir of ['Long', 'Short']) for (const mode of ['Decision', 'Detailed']) {
+    for (const dir of ['Long', 'Short']) for (const mode of ['Decision', 'Plan detail']) {
       const typed = { dir, mode, entry: 1000, stop: dir === 'Long' ? 950 : 1050, alerts: true };
       for (const [why, o, from] of [
         ['ATR stop, typed entry', { ...typed, atr: true }, 'an ATR stop'],
@@ -630,8 +630,7 @@ export async function planAlertChecks() {
   {
     // Labels in order. Hand-written bars carry no daily history, so the data
     // warning is on throughout; it is one of the warnings under test.
-    const STATEMENT = 'NO VALIDATED ENTRY SIGNAL · you choose direction and stop';
-    const split = (c) => { const t = readTable(c), at = t.findIndex((l) => /^(LONG|SHORT) · /.test(l)); return { warn: t.slice(0, at), body: t.slice(at).map((l) => l.split(' | ')[0]), text: t.join('\n'), last: t.at(-1) }; };
+    const split = (c) => { const t = readTable(c), at = t.findIndex((l) => /^BTC 4H CONTEXT|^(LONG|SHORT) · /.test(l)); return { warn: t.slice(0, at), body: t.slice(at).map((l) => l.split(' | ')[0]), text: t.join('\n'), last: t.at(-1) }; };
     const PLANNING = ['ENTRY', 'STOP', 'TARGET', 'SIZE', 'LOSS AT STOP', 'COST / BREAKEVEN'], ACTIVE = ['NET P&L', 'STOP', 'TARGET', 'SIZE', 'INITIAL RISK', 'AT STOP NOW', 'COST / BREAKEVEN'];
     for (const dir of ['Long', 'Short']) {
       const L = dir === 'Long', b = { dir, entry: 1000, stop: L ? 950 : 1050, alerts: true, posLev: 5 };
@@ -642,7 +641,7 @@ export async function planAlertChecks() {
         ['Active', { posLev: null }, ACTIVE],
       ]) {
         const s = split(await go(flat(1000, WARM), { ...b, stage, ...extra }));
-        const want = [`${dir.toUpperCase()} · ${stage.toUpperCase()}`, ...rowsWanted, 'MARKET', STATEMENT];
+        const want = [`${dir.toUpperCase()} · ${stage.toUpperCase()}`, ...rowsWanted, 'MARKET', '30D RANGE', STATEMENT];
         check(s.body.join(' / ') === want.join(' / ') && want.length <= 12 && s.warn.length === 1, `${want[0]}${extra.posLev === null ? ', no leverage' : ''}: ${s.body.length} rows in the agreed order${s.body.join() === want.join() ? '' : ' — got ' + s.body.join(' / ')}`);
       }
       // EVERY WARNING, all that can be true at once, above the plan and in order.
@@ -655,8 +654,10 @@ export async function planAlertChecks() {
         ['Active, price through the stop', { ...all, stage: 'Active' }, [DATA, BTC, THRU, LIQ]],
         ['Active, non-standard chart', { ...all, stage: 'Active', nonStd: true }, [DATA, BTC, STD, LIQ]],
       ]) {
-        const s = split(await go(bars, o));
-        check(s.warn.length === want.length && want.every((re, i) => re.test(s.warn[i])) && s.last === STATEMENT, `${dir} · ${why}: all ${want.length} warnings come first, in order, and the statement is still last${s.warn.length === want.length ? '' : ' — got ' + s.warn.join(' / ')}`);
+        for (const mode of ['Decision', 'Market detail', 'Plan detail', 'Diagnostics']) {
+          const s = split(await go(bars, { ...o, mode }));
+          check(s.warn.length === want.length && want.every((re, i) => re.test(s.warn[i])) && s.last === STATEMENT, `${dir} · ${why} · ${mode}: all ${want.length} warnings come first, in order, and the statement is still last${s.warn.length === want.length ? '' : ' — got ' + s.warn.join(' / ')}`);
+        }
       }
     }
     check(/dash := table\.new\([^\n]*bgcolor = color\.new\(chart\.bg_color, 0\)/.test(RAW), 'the panel background is opaque');
@@ -671,7 +672,7 @@ export async function planAlertChecks() {
   section('PLAN — zero ATR, tick noise and impossible leverage');
   {
     // Bars with no range at all: ATR(14) is exactly 0.
-    for (const mode of ['Decision', 'Detailed']) for (const stage of ['Planning', 'Active']) {
+    for (const mode of ['Decision', 'Plan detail']) for (const stage of ['Planning', 'Active']) {
       const p = panel(await go(flat(1000, WARM, 0), { entry: 1000, stop: 950, stage, mode }));
       check(!/Infinity|NaN|∞/.test(p) && (mode === 'Decision' || /5\.00% · ATR n\/a/.test(p)), `ATR 0, ${stage}, ${mode}: the stop distance is a percentage and no infinite ATR multiple is shown`);
     }
@@ -706,7 +707,7 @@ export async function planAlertChecks() {
     check(near(last(off, 't_stop'), 199000.01, 1e-12), `...while one between ticks still goes away from the entry (${last(off, 't_stop')})`);
 
     // 1/leverage at or under the maintenance rate: liquidated as it opens.
-    for (const dir of ['Long', 'Short']) for (const mode of ['Decision', 'Detailed']) {
+    for (const dir of ['Long', 'Short']) for (const mode of ['Decision', 'Plan detail']) {
       const o = { dir, entry: 1000, stop: dir === 'Long' ? 950 : 1050, mode, posLev: 50 };
       const bad = await go(flat(1000, WARM), { ...o, mmr: 2 }), ok = await go(flat(1000, WARM), { ...o, mmr: 1.9 });
       check(!Number.isFinite(last(bad, 'k_liqPx')) && last(bad, 'k_liqWarn') === 0 && /INCOMPATIBLE: 50(\.0+)?x posts 2(\.0+)?% margin, maintenance needs 2(\.0+)?%/.test(panel(bad)) && !/none above zero/.test(panel(bad)),

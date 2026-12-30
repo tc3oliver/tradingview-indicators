@@ -54,7 +54,7 @@
 //          can show two stops at once. The shipped script therefore uses
 //          input.float for every price the user enters.
 //
-// Record the four outcomes in TRADINGVIEW-VALIDATION.md items 47-50.
+// Record the four outcomes under "Price scale" in TRADINGVIEW-VALIDATION.md.
 // ============================================================================
 
 indicator("Scale Binding POC", overlay = true, max_lines_count = 10, max_labels_count = 10)

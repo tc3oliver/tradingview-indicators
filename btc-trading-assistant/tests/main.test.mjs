@@ -8,7 +8,7 @@
 
 import {
   rows, run, ser, eq, check, known, note, section, fin, CHART, ALT, ENTRY, STOP, DIST, TARGET,
-  BASE, PROD, RAW, HASH, rewrite, enable, extMaster, wire, asMode, setConst,
+  BASE, PROD, RAW, HASH, rewrite, asMode, setConst,
   symOverride, chartStandard, readTable, bser, decode, branchTypeLint, buildSeries,
 } from './harness.mjs';
 import { instrument, hookNames, missingSymbols } from './build-instrumented.mjs';
@@ -138,7 +138,7 @@ export async function sourceChecks() {
   // §17: the research-defined windows and thresholds are constants, not inputs.
   // A user retuning the semantics of a reading and then comparing their panel
   // with someone else's is the failure this freeze exists to prevent.
-  for (const c of ['Z_WIN', 'VOL_PCT_WIN', 'RVOL_DAYS', 'OI_ENTER', 'PREM_ENTER', 'TR_ENTER', 'LIQ_XEXIT']) {
+  for (const c of ['Z_WIN', 'VOL_PCT_WIN', 'RVOL_DAYS', 'OI_ENTER', 'PREM_ENTER', 'TR_ENTER', 'VOL_MIN', 'RANGE_BARS']) {
     check(new RegExp(`^${c}\\s*=`, 'm').test(RAW), `${c} is a frozen constant`);
   }
   const hysInputs = ['Percentile / z lookback', 'Volatility percentile lookback', 'RVOL comparison window',
@@ -243,12 +243,12 @@ async function ltfCheck(label, tf, parts, base4h) {
   check(checkedN > 0 && matched === checkedN, `${label}: 4H context is the last COMPLETED 4H bar (${matched}/${checkedN} bars)`);
   check(leaked === 0, `${label}: no bar reads the 4H bar it is currently inside — ${leaked} lookahead reads`);
 
-  // §14: below 4H the reading is stale by construction, and the panel must be
-  // able to say by how much rather than let a reader assume it refreshes.
-  const age = fin(ser(ctx, 't_ctxAge'));
+  // §14: below 4H the reading is stale by construction, and the panel must say
+  // which bar it holds rather than let a reader assume it refreshes.
+  const age = fin(ser(ctx, 't_ctxClose').map((c, i) => bars[i].t - c));
   const inRange = age.filter((v) => v >= 0 && v < 14_400_000).length;
   check(age.length > 0 && inRange === age.length,
-    `${label}: context age is always inside one 4H period (${age.length} bars) — the panel can state how old the reading is`);
+    `${label}: the close time in the title is always inside the last 4H period (${age.length} bars)`);
 }
 
 export async function timeframeChecks() {
@@ -341,8 +341,8 @@ export async function dataHonestyChecks() {
 
   // USD-notional open interest moves with price and cannot measure positioning.
   // Both detection paths get their own run.
-  const byCurrency = await run(rows.slice(-300), { source: asMode(BASE, 'Detailed'), oiCurrency: 'USD' });
-  const byMagnitude = await run(rows.slice(-300), { source: asMode(BASE, 'Detailed'), usdOI: true });
+  const byCurrency = await run(rows.slice(-300), { source: asMode(BASE, 'Market detail'), oiCurrency: 'USD' });
+  const byMagnitude = await run(rows.slice(-300), { source: asMode(BASE, 'Market detail'), usdOI: true });
   for (const [name, ctx] of [['declared currency', byCurrency], ['implausible magnitude', byMagnitude]]) {
     const flagged = bser(ctx, 'oiNotional').some((v) => v === 1);
     const oiOK = bser(ctx, 'oiOK').every((v) => v !== 1);
@@ -352,55 +352,13 @@ export async function dataHonestyChecks() {
   const t = readTable(byCurrency).join('\n');
   check(/REJECTED/.test(t), 'the rejection is stated on the panel, not just internally');
 
-  // An adapter that is enabled but never wired is MISCONFIGURED (status 1), and
-  // must not produce a reading.
-  const misc = await run(rows.slice(-300), { source: asMode(enable(extMaster(BASE), 'funding'), 'Detailed') });
-  const dm = decode(misc);
-  // Bar 0 has no closed 4H bar before it, so nothing has been sampled yet.
-  check(dm.stat.fd[0] === 0 && dm.stat.fd.slice(1).every((v) => v === 1), 'an enabled but unwired adapter reports MISCONFIGURED on every bar that has a sample');
-  check(fin(ser(misc, 't_fundRaw')).length === 0, '...and produces no funding reading');
-
-  // A wired adapter that stops moving becomes LIKELY STALE and its reading is
-  // withdrawn, rather than the last value standing as a live anomaly.
-  const cut = 200;
-  let stale = enable(extMaster(BASE), 'funding');
-  stale = wire(stale, 'Aggregated funding rate', `extFunding = bar_index < ${cut} ? (close - ta.sma(close, 20)) / ta.sma(close, 20) * 0.05 : 0.00042`);
-  const st = await run(rows.slice(-400), { source: asMode(stale, 'Detailed') });
-  const ds = decode(st);
-  const lateStat = ds.stat.fd.slice(cut + 12);
-  check(lateStat.length > 0 && lateStat.every((v) => v === 2), 'a frozen adapter is marked LIKELY STALE once past its threshold');
-  const lateRead = ser(st, 't_fundRaw').slice(cut + 12);
-  check(fin(lateRead).length === 0, '...and its reading is withdrawn while stale');
-
-  // Liquidation balance subtracts one feed from the other, so it is withheld
-  // unless the user declares the two share a unit. Landing inside [-1,+1] proves
-  // nothing: two unrelated scales also land there.
-  let paired = enable(enable(extMaster(BASE), 'long-liquidation'), 'short-liquidation');
-  paired = wire(paired, 'Long liquidations', 'extLiqL    = math.abs(close - close[1]) * volume');
-  paired = wire(paired, 'Short liquidations', 'extLiqS    = math.abs(high - low) * volume * 0.7');
-  const undeclared = await run(rows.slice(-300), { source: asMode(paired, 'Detailed') });
-  check(fin(ser(undeclared, 't_liqBal')).length === 0, 'liquidation balance withheld until the shared unit is declared');
-  const declared = await run(rows.slice(-300), {
-    source: asMode(setBool(paired, '  Long and short liquidations share one source and unit', true), 'Detailed'),
-  });
-  const bal = fin(ser(declared, 't_liqBal'));
-  check(bal.length > 0 && bal.every((v) => v >= -1 && v <= 1), `declared pairing produces a balance in [-1,+1] (${bal.length} bars)`);
 }
 
 // ---------------------------------------------------------------------------
 export async function semanticChecks() {
   section('SEMANTICS — direction comes from the raw value, rarity from the percentile');
 
-  const full = (s) => {
-    let x = extMaster(setBool(s, '  Long and short liquidations share one source and unit', true));
-    for (const l of ['long-liquidation', 'short-liquidation', 'funding', 'ETF flow']) x = enable(x, l);
-    x = wire(x, 'Long liquidations', 'extLiqL    = math.abs(close - close[1]) * volume');
-    x = wire(x, 'Short liquidations', 'extLiqS    = math.abs(high - low) * volume * 0.7');
-    x = wire(x, 'Aggregated funding rate', 'extFunding = (close - ta.sma(close, 20)) / ta.sma(close, 20) * 0.05');
-    x = wire(x, 'US spot BTC ETF net flow', 'extEtf     = (close - close[1]) * 100.0');
-    return x;
-  };
-  const ctx = await run(rows, { source: asMode(full(BASE), 'Debug') });
+  const ctx = await run(rows, { source: asMode(BASE, 'Diagnostics') });
   const d = decode(ctx);
 
   // The invariant that this whole design exists to enforce: a direction code is
@@ -408,7 +366,6 @@ export async function semanticChecks() {
   // decide it.
   const INV = [
     ['oi24', 't_oiChg24'], ['oi4', 't_oiChg4'], ['pm', 't_premium'],
-    ['fd', 't_fundRaw'], ['et', 't_etf5d'], ['lqB', 't_liqBal'],
   ];
   let bad = 0, tested = 0;
   for (const [key, hook] of INV) {
@@ -424,7 +381,7 @@ export async function semanticChecks() {
 
   // Percentiles must be percentiles.
   let outOfRange = 0, pTested = 0;
-  for (const hook of ['t_oiP4', 't_oiP24', 't_premP', 't_partP', 't_rvolSpotP', 't_rvolPerpP', 't_fundP', 't_etfP', 't_volPct']) {
+  for (const hook of ['t_oiP4', 't_oiP24', 't_premP', 't_partP', 't_rvolSpotP', 't_rvolPerpP', 't_volPct', 't_rngPos']) {
     for (const v of fin(ser(ctx, hook))) { pTested += 1; if (v < 0 || v > 100) outOfRange += 1; }
   }
   check(pTested > 0 && outOfRange === 0, `all ${pTested} percentile observations lie in [0, 100]`);
@@ -478,11 +435,11 @@ export async function panelChecks() {
   check(!/\dp\b/.test(text), 'Decision view prints no percentile ranks');
 
   // §13: three context lines, each with its word AND a plain number beside it.
-  for (const row of ['BTC TRADING ASSISTANT', 'MARKET', 'VOLATILITY', 'POSITIONING']) {
+  for (const row of ['BTC 4H CONTEXT', 'MARKET', 'VOLATILITY', 'POSITIONING', '30D RANGE']) {
     check(text.includes(row), `Decision view always shows ${row}`);
   }
   check(/4H CONTEXT/.test(text), '§14: the panel states that the context is 4H');
-  check(/closed (at this bar's open|\d)/.test(text), '§14: ...and how old that reading is, rather than implying it refreshes every bar');
+  check(text.includes(`closed ${new Date(rows.at(-1).t).toISOString().slice(0, 16).replace('T', ' ')} UTC`), '§14: ...and which bar it is, by its close time in UTC, rather than implying it refreshes every bar');
   check(/ATR \d/.test(text), '§13: VOLATILITY carries a plain ATR percentage, not a rank');
 
   // §13: WATCH is absent when there is nothing unusual, rather than spending a
@@ -503,7 +460,7 @@ export async function panelChecks() {
   const IMPERATIVES = ['buy ', 'sell ', 'go long', 'go short', 'enter long', 'enter short', 'take profit', 'signal:'];
   const imp = IMPERATIVES.filter((w) => text.toLowerCase().includes(w));
   check(imp.length === 0, `Decision view issues no entry instruction (${imp.join(', ') || 'none'})`);
-  check(decision.length <= 20, `Decision view is ${decision.length} rows — readable at a glance`);
+  check(decision.length === 7 && decision.map((l) => l.split(' ·')[0].split(' |')[0]).slice(0, 6).join() === 'BTC 4H CONTEXT,MARKET,VOLATILITY,POSITIONING,30D RANGE,SET A PLAN', `Decision view with no plan is the seven agreed rows, in order (${decision.length})`);
 
   // §16: DYNAMIC HIERARCHY. With a plan on, the plan leads and the market
   // compresses to one line.
@@ -512,7 +469,7 @@ export async function panelChecks() {
   const wp = withPlan.join('\n');
   check(/\bLONG\b/.test(wp), 'a direction appears only once the user has entered one');
   check(/^LONG · PLANNING/.test(withPlan.filter((l) => !/^DATA ISSUE/.test(l))[0]), '§16: with a plan on, the PLAN is the first thing on the panel after any warning');
-  check(withPlan.filter((l) => /^MARKET \|/.test(l)).length === 1 && /MARKET \|[^\n]*4H · /.test(wp) && !/VOLATILITY|POSITIONING/.test(wp), '§16: ...and the market context compresses to a single line');
+  check(withPlan.filter((l) => /^MARKET \|/.test(l)).length === 1 && /MARKET \|[^\n]*4H closed \d{4}-\d\d-\d\d \d\d:\d\d UTC · /.test(wp) && !/VOLATILITY|POSITIONING/.test(wp), '§16: ...and the market context compresses to a single line');
   for (const row of ['ENTRY', 'STOP', 'TARGET', 'SIZE', 'LOSS AT STOP', 'COST / BREAKEVEN', 'PRICE→ENTRY']) {
     check(wp.includes(row), `Planning view shows ${row}`);
   }
@@ -532,9 +489,9 @@ export async function panelChecks() {
   }
   check(!/PRICE→ENTRY/.test(act), 'Active view drops PRICE→ENTRY — the entry is already taken');
 
-  // §23: exactly three modes, and the mode is presentation only.
-  const modes = RAW.match(/options = \["Decision", "Detailed", "Debug"\]/);
-  check(modes !== null, 'exactly three display modes exist');
+  // §23: exactly four modes, and the mode is presentation only.
+  const modes = RAW.match(/options = \["Decision", "Market detail", "Plan detail", "Diagnostics"\]/);
+  check(modes !== null, 'exactly four display modes exist');
   check(/options = \["Compact", "Normal", "Large"\]/.test(RAW), '§19: three panel sizes exist');
   // The right-hand side of a TradingView chart belongs to the price scale: the
   // current-price label draws straight across a panel placed there, which is
@@ -544,18 +501,19 @@ export async function panelChecks() {
   check(posDefault === 'Middle right', `the dashboard defaults to ${posDefault}`);
   check(!/^Top /.test(posDefault), '...not either top corner, where the symbol and OHLC header draws over it');
   check(/tblPos == "Middle right"/.test(RAW) || /position\.middle_right/.test(RAW), 'and the default maps to a real Pine position constant');
-  const [dec, det, dbg] = await Promise.all([
+  const [dec, det, pln, dbg] = await Promise.all([
     run(rows, { source: BASE }),
-    run(rows, { source: asMode(BASE, 'Detailed') }),
-    run(rows, { source: asMode(BASE, 'Debug') }),
+    run(rows, { source: asMode(BASE, 'Market detail') }),
+    run(rows, { source: asMode(BASE, 'Plan detail') }),
+    run(rows, { source: asMode(BASE, 'Diagnostics') }),
   ]);
   let modeDrift = 0, modeN = 0;
   const ALL_HOOKS = [...CTX_HOOKS, 't_anomCount', 't_evPush', 't_trSt', 't_oi24St', 't_dirPack', 't_lvlPack', 't_statPack'];
   for (const key of ALL_HOOKS) {
-    const a = ser(dec, key), b = ser(det, key), c = ser(dbg, key);
-    for (let i = 0; i < a.length; i++) { modeN += 1; if (!eq(a[i], b[i]) || !eq(a[i], c[i])) modeDrift += 1; }
+    const a = ser(dec, key), b = ser(det, key), c = ser(dbg, key), e = ser(pln, key);
+    for (let i = 0; i < a.length; i++) { modeN += 1; if (!eq(a[i], b[i]) || !eq(a[i], c[i]) || !eq(a[i], e[i])) modeDrift += 1; }
   }
-  check(modeDrift === 0, `display mode changes no measurement (${modeN} values identical across all three modes)`);
+  check(modeDrift === 0, `display mode changes no measurement (${modeN} values identical across all four modes)`);
 
   // Panel size is presentation too — same rows, different text size.
   const large = readTable(await run(rows, { source: setStr(BASE, 'Panel size', 'Large') }));
@@ -564,36 +522,18 @@ export async function panelChecks() {
     `panel size changes no content (${compact.length} / ${decision.length} / ${large.length} rows)`);
 
   const dbgText = readTable(dbg).join('\n');
-  check(/DEBUG/.test(dbgText) && /Context clock/.test(dbgText), 'Debug mode exposes the context clock and internals');
-  check(!/DEBUG/.test(text), '...and Decision does not');
+  check(/DIAGNOSTICS/.test(dbgText) && /Context clock/.test(dbgText), 'Diagnostics exposes the context clock and internals');
+  check(!/DIAGNOSTICS|Context clock/.test(text + readTable(det).join('\n') + readTable(pln).join('\n')), '...and no other screen does');
+  check(!/DATA HEALTH|TRADE PLAN|PERP RVOL/.test(dbgText), '...and it is internal state only, not stacked on another screen');
 
   // §24: defaults.
   check(/showMa    = input\.bool\(false/.test(RAW), 'daily 200MA plot is off by default');
   check(/planOn = input\.bool\(false/.test(RAW), 'the trade plan is off by default');
-  check(/extOn      = input\.bool\(false/.test(RAW), 'external context is off by default');
   check(/alertsOn = input\.bool\(false/.test(RAW), 'plan alerts are off by default');
   check(!RAW.includes('"Include costs in position sizing"') && /qtyRaw = planOK \? riskBudget \/ lossPerUnit : na/.test(RAW), 'costs are INCLUDED in sizing, with no switch to take them out');
-  for (const a of ['funding', 'ETF flow', 'long-liquidation', 'short-liquidation']) {
-    const src = enable(BASE, a);
-    check(src !== BASE, `${a} adapter is off by default`);
-  }
   // §25: zero configuration to see market context.
   check(fin(ser(dec, 't_refClose')).length > 0, '§25: market context populates with nothing configured');
 
-  // §29: the table must never overflow. Worst case is Debug with every adapter
-  // live, the anomaly list at its ceiling and a full plan.
-  let worst = extMaster(setBool(BASE, '  Long and short liquidations share one source and unit', true));
-  for (const l of ['long-liquidation', 'short-liquidation', 'funding', 'ETF flow']) worst = enable(worst, l);
-  worst = wire(worst, 'Long liquidations', 'extLiqL    = math.abs(close - close[1]) * volume');
-  worst = wire(worst, 'Short liquidations', 'extLiqS    = math.abs(high - low) * volume * 0.7');
-  worst = wire(worst, 'Aggregated funding rate', 'extFunding = (close - ta.sma(close, 20)) / ta.sma(close, 20) * 0.05');
-  worst = wire(worst, 'US spot BTC ETF net flow', 'extEtf     = (close - close[1]) * 100.0');
-  worst = setConst(worst, 'MAX_ANOM', 9);
-  worst = setBool(worst, 'Enable trade plan', true);
-  const worstCtx = await run(rows, { source: asMode(worst, 'Debug') });
-  const used = fin(ser(worstCtx, 't_rowsUsed'));
-  const maxUsed = Math.max(...used);
-  check(maxUsed <= 76, `worst-case panel uses ${maxUsed} of 76 declared table rows`);
 }
 
 // ---------------------------------------------------------------------------
@@ -1184,8 +1124,8 @@ export async function geometryChecks() {
 //
 // The second one is a question about which scale the chart binds this indicator
 // to, which is per-instance UI state saved in the layout. Nothing offline renders
-// a pixel or knows about a scale. Manual items 40-46 are the only evidence for
-// it, and no number in this file may be offered in their place.
+// a pixel or knows about a scale. The "Price scale" items in
+// TRADINGVIEW-VALIDATION.md are the only evidence for it, and no number in this file may be offered in their place.
 export async function scaleAlignmentChecks() {
   section('PRICE-SCALE ALIGNMENT — the panel number and the drawn coordinate are one value');
 
@@ -1275,5 +1215,5 @@ export async function scaleAlignmentChecks() {
   // Vertical pan and zoom change no Pine value at all: y coordinates are prices
   // and prices do not know where the viewport is. That is precisely why nothing
   // here can speak to the reported symptom.
-  note('vertical pan / zoom / auto-scale change no value in this script — see TRADINGVIEW-VALIDATION.md items 40-46');
+  note('vertical pan / zoom / auto-scale change no value in this script — see "Price scale" in TRADINGVIEW-VALIDATION.md');
 }

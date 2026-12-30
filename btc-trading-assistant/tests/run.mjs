@@ -11,7 +11,7 @@ import {
   plannerChecks, alertChecks, drawingChecks, uxChecks, geometryChecks,
   scaleAlignmentChecks,
 } from './main.test.mjs';
-import { planChecks, planAlertChecks, planLoadChecks } from './plan.test.mjs';
+import { planScreenChecks, planChecks, planAlertChecks, planLoadChecks } from './plan.test.mjs';
 import { GROUPS } from './context.test.mjs';
 
 // In run order.
@@ -19,7 +19,7 @@ const SECTIONS = {
   datasetChecks, sourceChecks, differential, tieDifferential, plannerDifferential,
   timeframeChecks, independenceChecks, dataHonestyChecks, semanticChecks, panelChecks,
   paletteChecks, instrumentChecks, plannerChecks, alertChecks, drawingChecks, uxChecks,
-  geometryChecks, scaleAlignmentChecks, planChecks,
+  geometryChecks, scaleAlignmentChecks, planScreenChecks, planChecks,
   planAlertChecks, planLoadChecks,
   // context1, context2, ... numbered as in their headings.
   ...Object.fromEntries(GROUPS.map((g, k) => [`context${k + 1}`, g])),

@@ -1,7 +1,7 @@
 {
   "name": "btc-trading-assistant",
-  "version": "1.2.5",
-  "description": "One BTC TradingView indicator: a plan-first discretionary workflow. Confirmed 4H market context, interactive entry/stop/target, and cost-aware fixed-risk position sizing. No automatic directional signals — none of the eight pre-registered studies in research/ produced a tradable one.",
+  "version": "2.0.0",
+  "description": "One BTC TradingView indicator: a plan-first discretionary workflow. Closed-bar 4H market context, typed entry, stop and target, and cost-aware fixed-risk position sizing. No automatic directional signals — none of the eight pre-registered studies in research/ produced a tradable one.",
   "author": "tc3oliver",
   "license": "MPL-2.0",
   "type": "module",
