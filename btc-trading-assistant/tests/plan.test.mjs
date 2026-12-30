@@ -241,7 +241,75 @@ export async function planScreenChecks() {
       const syn = await p(true), real = await p(false), at = (t, k) => t.split('\n').find((l) => l.startsWith(k)) ?? '';
       const stopRow = stage === 'Active' ? 'STOP |' : 'INVALIDATION |';
       check(/· ATR n\/a\)/.test(at(syn, stopRow)) && /· [\d.]+ ATR\)/.test(at(real, stopRow)), `${stage}, non-standard chart, Plan detail: ATR n/a beside the stop (${at(syn, stopRow)})`);
-      check(/no plan alerts on this chart type/.test(at(syn, 'DISTANCE')) && !/bar close|RECREATE/.test(at(syn, 'DISTANCE')) && /alerts bar close.*RECREATE ALERT IF EDITED/.test(at(real, 'DISTANCE')), `${stage}, non-standard chart, Plan detail: it does not say alerts are on (${at(syn, 'DISTANCE')})`);
+      check(/alerts idle: none are sent on a non-standard chart/.test(at(syn, 'DISTANCE')) && !/bar close|RECREATE/.test(at(syn, 'DISTANCE')) && /alerts bar close.*RECREATE ALERT IF EDITED/.test(at(real, 'DISTANCE')), `${stage}, non-standard chart, Plan detail: it does not say alerts are on (${at(syn, 'DISTANCE')})`);
+    }
+    // BOTH SCREENS SAY WHETHER A PLAN ALERT WILL BE SENT, AND IT IS. The last bar
+    // trades through the entry and the stop, so an alert that can be sent is.
+    const cross = [...flat(1000, WARM), [1000, 1010, 890, 950]];
+    for (const stage of ['Planning', 'Active']) for (const entry of ['manual', 'market', 'no stop']) for (const nonStd of [false, true]) {
+      const o = { entry: 1000, stop: 900, stage, alerts: true, nonStd, ...(entry === 'no stop' ? { rawStop: '0.0' } : {}) };
+      const see = async (mode) => {
+        let src = build({ rtFrom: cross.length - 2, ...o, mode });
+        if (entry === 'market') src = num(src, 'Manual entry price (0 = current price)', '0.0');
+        return run(mk(cross), { source: src, alertMode: 'historical' });
+      };
+      const [d, p] = [await see('Decision'), await see('Plan detail')], sent = planMsgs(d).length;
+      const dec = readTable(d).find((l) => /^LONG · /.test(l)) ?? '', det = readTable(p).find((l) => /^(DISTANCE|ALERTS) \|/.test(l)) ?? '';
+      const why = nonStd ? 'none are sent on a non-standard chart' : entry === 'no stop' ? 'the plan is not complete' : stage === 'Planning' && entry === 'market' ? 'a market-following entry is never alerted' : null;
+      const agree = why === null ? /ALERTS ON · bar close/.test(dec) && /alerts bar close/.test(det) && /RECREATE ALERT IF EDITED/.test(det)
+        : dec.includes(`ALERTS IDLE · ${why}`) && det.includes(`idle: ${why}`) && !/RECREATE|bar close/.test(det);
+      check(agree && sent === (why === null ? 1 : 0) && planMsgs(p).length === sent, `${stage}, ${entry === 'no stop' ? entry : `${entry} entry`}, ${nonStd ? 'non-standard' : 'standard'} chart: ${why ?? 'alerts on'}, on both screens, and ${sent} sent (${det})`);
+    }
+  }
+
+  // THE WIDTH OF MARKET DETAIL. Its table is as wide as its longest row, and four
+  // rows are built from lists. The longest warning is known to fit the pane on a
+  // live chart, so no other row may be longer. The texts are the script's own
+  // expressions, evaluated here over every state, with wide numbers in them.
+  section('PANEL — no list row of Market detail is longer than the longest warning');
+  {
+    const js = (e) => e.split(/("[^"]*")/).map((x, k) => (k % 2 ? x : x.replace(/\band\b/g, '&&').replace(/\bor\b/g, '||').replace(/\bnot\b/g, '!'))).join('');
+    const S = {
+      str: { lower: (x) => x.toLowerCase(), tostring: String, contains: (a, b) => a.includes(b), length: (x) => x.length }, na: (x) => x == null,
+      pRank: () => '99.9p', pctS: () => '-1234.56%', pct4: () => '-12.3456%', sgn2: () => '-123.45', ageStr: () => '9999d', trendWhy: '',
+      oiP24: 1, oiP4: 1, premP: 1, partP: 1, oiChg24h: 1, oiChg4h: 1, premium: 1, trendDist: 1,
+    };
+    const ev = (e, extra = {}) => new Function('S', `with (S) { return (${js(e)}); }`)(Object.assign(Object.create(S), extra));
+    const grab = (re, what) => { const m = RAW.match(re); if (!m) throw new Error(`width test: ${what} not found in main.pine`); return m; };
+    const expr = (name) => grab(new RegExp(`^${name} *= (.+)$`, 'm'), name)[1];
+    for (const f of ['intWord', 'oiPhrase', 'premPhrase', 'partPhrase', 'trendPhrase', 'sInt', 'sOi', 'sPrem', 'sPart', 'sRvol', 'evLine']) {
+      const [, args, body] = grab(new RegExp(`^${f}\\(([^)]*)\\) +=>\\s+(.+)$`, 'm'), f);
+      S[f] = new Function('S', `with (S) { return (${args}) => ${js(body)}; }`)(S);
+    }
+    const longest = (list) => list.reduce((a, b) => (b.length > a.length ? b : a), '');
+    const all = { WATCH: [], 'UNUSUAL NOW': [], 'WHAT CHANGED': [], EVENT: [], warning: [] };
+    const anoms = [...RAW.matchAll(/^addAnom\("([^"]+)", +\d+, (.+?\)), +\w+ != 0,/gm)], fires = [...RAW.matchAll(/^ +fire\((".+)\)$/gm)].map((m) => m[1]);
+    const feeds = [...RAW.matchAll(/^se\w+ += statusEvent\("([^"]+)"/gm)].map((m) => m[1]);
+    all['UNUSUAL NOW'].push(`UNUSUAL NOW: ${anoms.length}` + anoms.map((m) => ` · ${m[1]} ${S.pRank()}`).join(''));
+    const D = [-1, 0, 1];
+    for (const lvl of [1, 2]) for (const dir of D) {
+      const st = { trSt: dir };
+      for (const k of ['oi24', 'oi4', 'pm', 'pt', 'rs', 'rp']) { st[`${k}Lvl`] = lvl; st[`${k}Dir`] = dir; }
+      for (const m of anoms) all.WATCH.push('WATCH · ' + ev(m[2], st));
+      for (const f of fires) all.EVENT.push(S.evLine(ev(f, st), 5, 0));
+      for (const pl of [1, 2]) for (const pd of D) for (const trPrev of D) for (const kTr of [0, 1, 2, 3]) for (const kOi of [0, 1, 2, 3]) {
+        if (kOi === 3 && pl === lvl && pd === dir) continue;   // that is no change
+        const c = { ...st, trPrev, oi24PrevL: pl, oi24DirPrev: pd, kTr, kOi };
+        all['WHAT CHANGED'].push('WHAT CHANGED · ' + ev(expr('changes'), { chTr: ev(expr('chTr'), c), chOi: ev(expr('chOi'), c) }));
+      }
+    }
+    for (const f of feeds) for (const t of ['TS_DOWN', 'TS_UP']) all.EVENT.push(S.evLine(`${f} ${ev(expr(t))}`, 5, 0));
+    for (const trendScore of [-2, -1, 0, 1, 2]) for (const dMom12w of [null, 1]) all.WATCH.push('WATCH · ' + ev(expr('trWatch'), { kTr: 1, kTrendWord: ev(expr('kTrendWord'), { trendScore, dMom12w }) }));
+    // An event starts in the second column, after the widest label of the first.
+    const market = RAW.slice(RAW.indexOf('= MARKET DETAIL ='), RAW.indexOf('= PLAN DETAIL ='));
+    const label = longest([...market.matchAll(/measRow\(dash, r, "([^"]+)"/g)].map((m) => m[1]));
+    for (const planOn of [false, true]) for (const blkChart of [false, true]) for (const entryLive of [false, true]) for (const atrStopOn of [false, true]) all.warning.push(ev(expr('chartTxt'), { planOn, blkChart, entryLive, atrStopOn }));
+    const warning = longest(all.warning);
+    check(anoms.length === 6 && fires.length === 6 && feeds.length === 3, `every source of these rows is found: ${anoms.length} measures, ${fires.length} events, ${feeds.length} feeds`);
+    note(`longest warning, ${warning.length}: ${warning}`);
+    for (const k of ['WATCH', 'UNUSUAL NOW', 'WHAT CHANGED', 'EVENT']) {
+      const t = longest(all[k]), n = t.length + (k === 'EVENT' ? label.length : 0);
+      check(n < warning.length, `${k}: at most ${n} characters${k === 'EVENT' ? `, ${label.length} of them the label column` : ''}, the longest warning has ${warning.length} — "${t}"`);
     }
   }
 }
@@ -501,7 +569,7 @@ export async function planChecks() {
   section('PLAN — degenerate and extreme inputs');
   {
     const EXT = [
-      ['stop 0 (unset)', { entry: 1000, stop: 950, rawStop: '0.0', stop: 1 }],
+      ['stop 0 (unset)', { entry: 1000, rawStop: '0.0', stop: 1 }],
       ['manual entry 0', { rawEntry: '0.0', entry: 1000, stop: 950 }],
       ['stop equal to entry', { entry: 1000, stop: 1000 }],
       ['stop one tick from entry, 10% risk, 10x cap', { entry: 1000, stop: 999.5, tick: 0.5, risk: 10, lev: 10 }],

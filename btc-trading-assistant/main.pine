@@ -2134,7 +2134,10 @@ stepTxt    = planActive ? "actual" : not stepKnown ? "STEP UNKNOWN · unrounded"
 STOP_CAVEAT = "if filled at the stop · a gap or slippage loses more"
 tooSmallTxt = "BELOW MINIMUM ORDER · this risk sizes to " + qtyFmt(qtyIdeal) + ", the smallest order is " + qtyFmt(qtyStep) + " · cannot be placed"
 tgtWrongTxt = "wrong side · must be " + (isLong ? "above" : "below") + " entry for a " + (isLong ? "long" : "short")
-alertTxt    = not alertsOn ? "" : alPlanning or alLive ? "ALERTS ON · " + (alIntrabar ? "intrabar" : "bar close") + " · recreate the alert after ANY change here" : "ALERTS IDLE · " + (not stdChart ? "none are sent on a non-standard chart" : not planOK ? "the plan is not complete" : "a market-following entry is never alerted")
+// One alert state for both plan screens: on only while a plan alert can be sent.
+alSends     = alPlanning or alLive
+alIdleTxt   = not stdChart ? "none are sent on a non-standard chart" : not planOK ? "the plan is not complete" : "a market-following entry is never alerted"
+alertTxt    = not alertsOn ? "" : alSends ? "ALERTS ON · " + (alIntrabar ? "intrabar" : "bar close") + " · recreate the alert after ANY change here" : "ALERTS IDLE · " + alIdleTxt
 preTxt      = preStop ? "Price was already through the stop when this loaded — no alert was sent. It re-arms when a bar closes back inside the stop." : ""
 toStopTxt   = na(toStopR) ? "n/a" : toStopR > 0 ? rAbs(toStopR) : "THROUGH by " + rAbs(-toStopR)
 toTgtTxt    = na(toTargetR) ? "n/a" : toTargetR > 0 ? rAbs(toTargetR) : "REACHED · " + rAbs(-toTargetR) + " past"
@@ -2471,7 +2474,12 @@ if showTable and barstate.islast
             r += 1
             measRow(dash, r, "LIVE", rStr(liveR) + "  ·  net " + susd(livePnlNet) + "  ·  gross " + susd(livePnlGross), planActive ? "ACTIVE" : "PLANNING")
             r += 1
-            measRow(dash, r, "DISTANCE", "stop " + toStopTxt + (tgtOK ? "  ·  target " + toTgtTxt : "") + "  ·  entry " + rStr(toEntryR) + (not alertsOn ? "" : not stdChart ? "  ·  no plan alerts on this chart type" : "  ·  alerts " + (alIntrabar ? "intrabar" : "bar close")), not alertsOn or not stdChart ? "" : preStop ? "THROUGH STOP AT LOAD" : preTgt ? "THROUGH TGT AT LOAD" : "RECREATE ALERT IF EDITED")
+            measRow(dash, r, "DISTANCE", "stop " + toStopTxt + (tgtOK ? "  ·  target " + toTgtTxt : "") + "  ·  entry " + rStr(toEntryR) + (not alertsOn ? "" : alSends ? "  ·  alerts " + (alIntrabar ? "intrabar" : "bar close") : "  ·  alerts idle: " + alIdleTxt), not alSends ? "" : preStop ? "THROUGH STOP AT LOAD" : preTgt ? "THROUGH TGT AT LOAD" : "RECREATE ALERT IF EDITED")
+            r += 1
+
+        // Without a complete plan there is no DISTANCE row to carry the alert state.
+        if planOn and not planOK and alertsOn
+            measRow(dash, r, "ALERTS", "idle: " + alIdleTxt, "")
             r += 1
 
     // ============================================== DIAGNOSTICS ==============

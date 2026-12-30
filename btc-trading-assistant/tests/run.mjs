@@ -1,8 +1,8 @@
-import { fork } from 'node:child_process';
-import { once } from 'node:events';
 import { availableParallelism } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { results } from './harness.mjs';
+import { runSection } from './run-section.mjs';
+import { runnerChecks } from './run-section.test.mjs';
 import { datasetChecks } from './dataset.test.mjs';
 import { differential, tieDifferential, plannerDifferential } from './differential.test.mjs';
 import {
@@ -16,7 +16,7 @@ import { GROUPS } from './context.test.mjs';
 
 // In run order.
 const SECTIONS = {
-  datasetChecks, sourceChecks, differential, tieDifferential, plannerDifferential,
+  runnerChecks, datasetChecks, sourceChecks, differential, tieDifferential, plannerDifferential,
   timeframeChecks, independenceChecks, dataHonestyChecks, semanticChecks, panelChecks,
   paletteChecks, instrumentChecks, plannerChecks, alertChecks, drawingChecks, uxChecks,
   geometryChecks, scaleAlignmentChecks, planScreenChecks, planChecks,
@@ -49,27 +49,10 @@ console.log('='.repeat(94));
 // SECTIONS_AT_ONCE=1 runs them one after another.
 //
 // A section that dies, exits non-zero without a failed check, or ends without
-// reporting is a failure, never a silent skip.
+// reporting is a failure, never a silent skip. See run-section.mjs.
 const total = { pass: 0, fail: 0, failures: [], known: [] };
 const self = fileURLToPath(import.meta.url);
 const started = Date.now();
-
-async function runSection(name) {
-  const t0 = Date.now(), out = [];
-  let msg = null;
-  const child = fork(self, [name], { silent: true });
-  child.stdout.on('data', (b) => out.push(b));
-  child.stderr.on('data', (b) => out.push(b));
-  child.on('message', (m) => { msg = m; });
-  // Both: `close` is the end of its output, `disconnect` the end of its messages.
-  const [[code, signal]] = await Promise.all([once(child, 'close'), once(child, 'disconnect')]);
-  const r = msg ?? { pass: 0, fail: 0, known: [], failures: [], rss: 0 };
-  if (!msg || (code !== 0 && r.fail === 0)) {
-    r.fail += 1;
-    r.failures.push(`${name} did not finish (${signal ?? `exit ${code}`})`);
-  }
-  return { ...r, name, seconds: (Date.now() - t0) / 1000, text: Buffer.concat(out).toString() };
-}
 
 const names = Object.keys(SECTIONS);
 // By far the longest section goes first, so the run does not end waiting for it alone.
@@ -90,7 +73,7 @@ const flush = () => {
 await Promise.all(Array.from({ length: atOnce }, async () => {
   while (next < names.length) {
     const k = order[next++];
-    done[k] = await runSection(names[k]);
+    done[k] = await runSection(self, names[k]);
     flush();
   }
 }));
