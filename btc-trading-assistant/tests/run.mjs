@@ -6,6 +6,8 @@ import {
   plannerChecks, alertChecks, drawingChecks, uxChecks, geometryChecks,
   scaleAlignmentChecks,
 } from './main.test.mjs';
+import { planChecks } from './plan.test.mjs';
+import { contextChecks } from './context.test.mjs';
 
 console.log('='.repeat(94));
 console.log('BTC Trading Assistant — offline verification');
@@ -27,6 +29,8 @@ await drawingChecks();
 await uxChecks();
 await geometryChecks();
 await scaleAlignmentChecks();
+await planChecks();
+await contextChecks();
 
 console.log(`\n${'='.repeat(94)}`);
 console.log(`${results.pass} passed, ${results.fail} failed`);
