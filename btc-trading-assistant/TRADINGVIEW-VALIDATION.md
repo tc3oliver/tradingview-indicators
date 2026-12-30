@@ -315,6 +315,30 @@ scale, so prevention is a README note, not a code change.
 
 ---
 
+## PLAN AND ALERT CORRECTNESS (items 51–62)
+
+The arithmetic and the alert state machine are executed offline on hand-written
+candles (`tests/plan.test.mjs`). The offline runtime runs a script once per bar,
+performs no type checking, and treats only the last bar as realtime, so the items
+below are **not verified** and are not claimed to be.
+
+| # | Check | Why it is here |
+|---|---|---|
+| 51 | **The script compiles in the Pine Editor** with no error and no new warning | The offline runtime does not type-check. This change adds `varip` declarations, new inputs and several functions |
+| 52 | **`syminfo.mincontract` on your perpetual is the order step**, and the planned quantity is a multiple of it. Compare with the exchange's order ticket | It is `na` offline and substituted in tests. The script uses the one reported number as both step and minimum |
+| 53 | **`syminfo.mintick` snaps entry, stop and target**, the stop away from entry, and a price already on the tick does not move | Substituted offline |
+| 54 | **Bar close timing**: create the alert, let price wick through the stop and close back. One message arrives at the bar's close and says `bar close` | Delivery by a server-side alert cannot be exercised offline |
+| 55 | **Intrabar timing**: the message arrives on the first tick through the level and is **not repeated on later ticks of the same bar** | This is the `varip` rollback behaviour. The offline runtime runs one tick per bar and cannot reproduce a rollback |
+| 56 | **Intrabar, stop then target in one bar**: two messages, in that order, neither repeated | Depends on `alert.freq_all` plus the `varip` latches on a live tick stream |
+| 57 | **A level crossed in loaded history alerts on its first realtime crossing** | Simulated offline with the last bar as realtime; confirm on a live chart |
+| 58 | **Price already through the stop when the chart loads**: the panel says so, and no alert arrives | Same |
+| 59 | **A stale alert is recognisable**: create an alert, change the stop in the settings, let the OLD level trade. The message shows the old stop and quantity, and the panel shows the reminder to recreate it | The settings snapshot is TradingView's behaviour, documented but not testable offline |
+| 60 | **A gap over the stop** (weekend-gap instrument or a replayed bar) produces `gapped through` | Simulated offline only |
+| 61 | **Estimated liquidation against your exchange's own figure** for the same entry, leverage and isolated margin. Record the difference | The formula ignores fees, funding, tier maintenance amounts and mark price |
+| 62 | **The Decision panel is still readable** with the added rows (`INITIAL RISK`, `AT STOP NOW`, the caveat line, `ALERTS`, and `MARGIN` / `LIQUIDATION` when enabled) at Compact, Normal and Large | Row text is inspected offline; layout is not |
+
+---
+
 ## Not part of this indicator
 
 `tools/microstructure/` is a Node collector for the M2 prospective order-book
