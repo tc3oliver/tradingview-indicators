@@ -171,19 +171,37 @@ export function buildSeries(src, { usdOI = false } = {}) {
   };
 }
 
+// One row per UTC day, from the 4H rows that exist in it: a day with a bar
+// missing is still a day, and closes on the last bar it has.
+export const dailyOf = (src) => {
+  const out = [];
+  for (const r of src) {
+    const t = r.t - (r.t % (6 * H4)), d = out.at(-1);
+    if (d?.t !== t) { out.push({ ...r, t }); continue; }
+    for (const k of ['close', 'spotClose', 'oi', 'oiValue']) d[k] = r[k];
+    for (const k of ['volume', 'spotVolume']) d[k] += r[k];
+    d.high = Math.max(d.high, r.high); d.low = Math.min(d.low, r.low);
+    d.spotHigh = Math.max(d.spotHigh, r.spotHigh); d.spotLow = Math.min(d.spotLow, r.spotLow);
+  }
+  return out;
+};
+export const dailySeries = (days) => Object.fromEntries(Object.entries(buildSeries(days)).map(([k, bars]) => [k, bars.map((b) => ({ ...b, closeTime: b.openTime + 6 * H4 - 1 }))]));
+
 // The provider is TIMEFRAME-AWARE, and it has to be. This indicator requests 4H
 // data from a chart that may be running at 1H, so a provider that returned the
 // same array whatever timeframe was asked for would make the lower-timeframe
 // tests pass while testing nothing at all — request.security(sym, "240") would
 // hand back the chart's own bars and the "context is the previous completed 4H
 // bar" claim would never be exercised. `byTf` maps a requested timeframe to its
-// own series; anything unmapped falls back to 4H, which is what the daily
-// request resolves to offline.
+// own series; anything unmapped falls back to 4H, and the runtime then builds the
+// daily bars itself by counting six 4H bars. That is right only while no 4H bar
+// is missing. A test that removes one, or a day, passes real daily bars in
+// `byTf.D` (dailyOf below) and the request is served those.
 export function makeProvider(byTf, opts = {}) {
   const lookup = (id, tf) => (byTf[tf] ?? byTf['240'])?.[String(id).split(':').pop()];
   return new (class extends BaseProvider {
     constructor() { super({ requiresApiKey: false, providerName: 'Local' }); }
-    getSupportedTimeframes() { return new Set(['240', '60', '15', '5']); }
+    getSupportedTimeframes() { return new Set(['240', '60', '15', '5', ...(byTf.D ? ['D'] : [])]); }
     async _getMarketDataNative(id, tf) { return lookup(id, tf) ?? []; }
     async getSymbolInfo(id) {
       // A base-unit OI feed is not a currency amount, so TradingView reports
@@ -199,7 +217,17 @@ export function makeProvider(byTf, opts = {}) {
 
 // `opts.byTf` supplies extra timeframes; without it the chart series is served
 // for every request, which is correct when the chart already runs at 4H.
-export const run = async (src, opts = {}) => {
+//
+// The runtime is deterministic and nothing here writes to a finished run, so
+// one input is run once per process and every check on it shares the result.
+// The key is everything that reaches the runtime.
+const ran = new Map();
+export const run = (src, opts = {}) => {
+  const key = createHash('sha256').update(JSON.stringify([src, { ...opts, source: opts.source ?? BASE }])).digest('hex');
+  if (!ran.has(key)) ran.set(key, runOnce(src, opts));
+  return ran.get(key);
+};
+const runOnce = async (src, opts) => {
   const byTf = { '240': buildSeries(src, opts), ...(opts.byTf ?? {}) };
   const p = new PineTS(makeProvider(byTf, opts), opts.chart ?? CHART, opts.tf ?? '240', src.length);
   if (opts.alertMode) p.setAlertMode(opts.alertMode);
@@ -266,7 +294,7 @@ export const readTable = (ctx) => {
 
 // ------------------------------------------------------------- reporting ----
 export const results = { pass: 0, fail: 0, failures: [], known: [] };
-let n = +(process.env.CHECK_OFFSET ?? 0); // run.mjs numbers the checks across its per-section processes
+let n = 0; // within this process; run.mjs renumbers across sections
 export const check = (ok, msg) => {
   n += 1;
   if (ok) results.pass += 1;

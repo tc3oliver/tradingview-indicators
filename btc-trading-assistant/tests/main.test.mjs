@@ -177,10 +177,11 @@ export async function sourceChecks() {
   // timeframe.period inside a request.security expression resolves against the
   // REQUESTED timeframe, not the chart's, so it silently becomes zero.
   check(!/\bOFS\b/.test(RAW), 'no history offset is derived from timeframe.period inside a request context');
-  check(/isLTF \? \w+ : \w+/.test(RAW), 'the completed-bar selection happens in chart scope, where isLTF is meaningful');
-  const la = (RAW.match(/lookahead = barmerge\.lookahead_on/g) ?? []).length;
-  const prev = (RAW.match(/\[1\][^\n]*lookahead = barmerge\.lookahead_on/g) ?? []).length;
-  check(la === prev + 1, `every lookahead_on request is paired with a [1] offset, plus the daily idiom (${la} total)`);
+  check(!/\bisLTF\b/.test(code), 'no chart-timeframe switch: every chart reads the last closed 4H bar through the same requests');
+  const la = (code.match(/lookahead = barmerge\.lookahead_on/g) ?? []).length;
+  const prev = (code.match(/request\.security\((?:(?!request\.security)[\s\S])*?\[1\]\],\s*lookahead = barmerge\.lookahead_on/g) ?? []).length;
+  const secs = (code.match(/request\.security\(/g) ?? []).length;
+  check(la === prev && la === secs, `every request is lookahead_on paired with a [1] offset — the non-repainting idiom (${la} of ${secs})`);
 }
 
 // ---------------------------------------------------------------------------
@@ -216,7 +217,7 @@ function split(src, parts) {
 // One timeframe's worth of the lower-timeframe contract, run for 5m, 15m and 1H.
 // Below 4H the context must be the last COMPLETED 4H bar, held for the whole
 // period, and it must never read the bar the chart is currently inside.
-async function ltfCheck(label, tf, parts, base4h, four) {
+async function ltfCheck(label, tf, parts, base4h) {
   const bars = split(base4h, parts);
   let ctx = null;
   try {
@@ -230,19 +231,19 @@ async function ltfCheck(label, tf, parts, base4h, four) {
   check(ticks > 0 && ticks <= bars.length / parts + 1,
     `${label}: context clock ticked ${ticks} times over ${bars.length} bars (~1 per 4H period)`);
 
-  const ref4 = ser(four, 't_refClose');
+  // Expected values come from the data, not from another run of the script: the
+  // context held during 4H period k is the close of 4H bar k - 1.
   const refL = ser(ctx, 't_refClose');
   let matched = 0, checkedN = 0, leaked = 0;
   for (let k = 2; k < base4h.length; k++) {
-    const want = ref4[k - 1];
-    if (!Number.isFinite(want)) continue;
+    const want = base4h[k - 1].close, inside = base4h[k].close;
     for (let j = 0; j < parts; j++) {
       const got = refL[parts * k + j];
       if (!Number.isFinite(got)) continue;
       checkedN += 1;
       if (Math.abs(got - want) < 1e-6) matched += 1;
       // Reading the bar the chart is currently inside would be lookahead.
-      if (Math.abs(got - ref4[k]) < 1e-9 && Math.abs(ref4[k] - want) > 1e-9) leaked += 1;
+      if (Math.abs(got - inside) < 1e-9 && Math.abs(inside - want) > 1e-9) leaked += 1;
     }
   }
   check(checkedN > 0 && matched === checkedN, `${label}: 4H context is the last COMPLETED 4H bar (${matched}/${checkedN} bars)`);
@@ -276,14 +277,17 @@ export async function timeframeChecks() {
   // and every check below would pass while testing nothing — a trap this suite
   // fell into once already.
   const base4h = rows.slice(-400);
-  const four = await run(base4h, { source: BASE, tf: '240' });
-  await ltfCheck('1H', '60', 4, base4h, four);
-  await ltfCheck('15m', '15', 16, base4h, four);
+  // The 4H chart is held to the same rule as the lower timeframes: it reads the
+  // bar that has closed, not the one it is drawing. tests/context.test.mjs
+  // compares the four charts field by field.
+  const ref4 = ser(await run(base4h, { source: BASE, tf: '240' }), 't_refClose');
+  const closed4 = base4h.slice(1).filter((r, k) => Math.abs(ref4[k + 1] - base4h[k].close) < 1e-6).length;
+  check(closed4 === base4h.length - 1, `4H: the context is the last COMPLETED 4H bar on the 4H chart too (${closed4}/${base4h.length - 1} bars)`);
+  await ltfCheck('1H', '60', 4, base4h);
+  await ltfCheck('15m', '15', 16, base4h);
   // 48 sub-bars per 4H bar, so a shorter 4H window keeps the run affordable
   // while still crossing many context boundaries.
-  const short4h = rows.slice(-120);
-  const short4 = await run(short4h, { source: BASE, tf: '240' });
-  await ltfCheck('5m', '5', 48, short4h, short4);
+  await ltfCheck('5m', '5', 48, rows.slice(-120));
 
   // PREFIX INVARIANCE. Re-running on a shorter history must not change any value
   // on the bars both runs share. A repainting construct fails this.
@@ -358,7 +362,8 @@ export async function dataHonestyChecks() {
   // must not produce a reading.
   const misc = await run(rows.slice(-300), { source: asMode(enable(extMaster(BASE), 'funding'), 'Detailed') });
   const dm = decode(misc);
-  check(dm.stat.fd.every((v) => v === 1), 'an enabled but unwired adapter reports MISCONFIGURED on every bar');
+  // Bar 0 has no closed 4H bar before it, so nothing has been sampled yet.
+  check(dm.stat.fd[0] === 0 && dm.stat.fd.slice(1).every((v) => v === 1), 'an enabled but unwired adapter reports MISCONFIGURED on every bar that has a sample');
   check(fin(ser(misc, 't_fundRaw')).length === 0, '...and produces no funding reading');
 
   // A wired adapter that stops moving becomes LIKELY STALE and its reading is
@@ -480,7 +485,7 @@ export async function panelChecks() {
     check(text.includes(row), `Decision view always shows ${row}`);
   }
   check(/4H CONTEXT/.test(text), '§14: the panel states that the context is 4H');
-  check(/live bar|closed \d/.test(text), '§14: ...and how old that reading is, rather than implying it refreshes every bar');
+  check(/closed (at this bar's open|\d)/.test(text), '§14: ...and how old that reading is, rather than implying it refreshes every bar');
   check(/ATR \d/.test(text), '§13: VOLATILITY carries a plain ATR percentage, not a rank');
 
   // §13: WATCH is absent when there is nothing unusual, rather than spending a
@@ -904,8 +909,8 @@ export async function alertChecks() {
   check(/^alEval\s+= alRT and \(alIntrabar or barstate\.isconfirmed\)$/m.test(RAW),
     'by default a level is judged on the confirmed bar; judging the forming bar is an explicit choice');
 
-  // The 4H context alerts from v1.0 are untouched.
-  check(/alert\(txt, alert\.freq_once_per_bar_close\)/.test(RAW), 'the confirmed 4H context alerts are unchanged');
+  // The 4H context alerts keep v1.0's timing; one call now lists every event of the bar.
+  check(/alert\(array\.join\(barAll, " \+ "\), alert\.freq_once_per_bar_close\)/.test(RAW), 'the confirmed 4H context alerts are still sent at the bar close');
 }
 
 // ---------------------------------------------------------------------------
@@ -1086,7 +1091,7 @@ export async function geometryChecks() {
   // Comments are stripped first: the file explains at length why the visible-range
   // anchor was removed, and naming the built-in in that explanation is not reading it.
   check(!/chart\.(right|left)_visible_bar_time/.test(RAW.replace(/\/\/.*$/gm, '')),
-    '...and no CODE reads the visible range, so scrolling does not re-execute 13 request.security calls');
+    '...and no CODE reads the visible range, so scrolling does not re-execute the request.security calls');
 
   // ---- the coordinates themselves ------------------------------------------
   const longCtx = await run(sample, { source: plan({ entry: ENTRY, stop: STOP }) });
