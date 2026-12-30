@@ -640,7 +640,8 @@ function truth(o, entryLive, atr) {
   const budget = o.riskCash != null ? o.riskCash : eq * (o.risk ?? 1) / 100;
   const qtyRaw = budget / riskPerUnit;
   const qtyCap = (o.lev ?? 100) * eq / entry;
-  const qty = Math.min(qtyRaw, qtyCap);
+  // The chart is the BTC perpetual and no step is typed: sizes go down to 0.001.
+  const qty = Math.floor(Math.min(qtyRaw, qtyCap) / 0.001 + 1e-9) * 0.001;
   const target = (o.target ?? 0) > 0 ? o.target : entry + s * (o.tgtR ?? 2) * dist;
   const grossR = Math.abs(target - entry) / dist;
   const netR = grossR - (costEntryU + target * x) / dist;
@@ -697,8 +698,10 @@ export async function plannerChecks() {
 
   // §5: the promise. With costs on, being stopped out costs what you said you
   // would risk — the stop loss AND the round trip, not the stop loss alone.
-  const withCost = await run(sample, { source: plan({ entry: ENTRY, stop: STOP, eq: 25000, risk: 2 }) });
-  const noCost = await run(sample, { source: plan({ entry: ENTRY, stop: STOP, eq: 25000, risk: 2, entryBp: 0, exitBp: 0 }) });
+  // On a symbol with no known step, so that no rounding is mixed in.
+  const sym = { ticker: 'BTCUSDT', mincontract: NaN };
+  const withCost = await run(sample, { source: plan({ entry: ENTRY, stop: STOP, eq: 25000, risk: 2 }), sym });
+  const noCost = await run(sample, { source: plan({ entry: ENTRY, stop: STOP, eq: 25000, risk: 2, entryBp: 0, exitBp: 0 }), sym });
   const qc = fin(ser(withCost, 't_qty')).at(-1), qn = fin(ser(noCost, 't_qty')).at(-1);
   check(qc < qn, `including costs makes the position SMALLER (${qc.toFixed(6)} vs ${qn.toFixed(6)}), which is the whole point`);
   const realisedLoss = qc * (DIST + ENTRY * 0.0005 + STOP * 0.0005);
@@ -802,7 +805,7 @@ export async function alertChecks() {
   const off = await run(sample, { source: plan({ ...base }) });
   check(ser(off, 't_alFire').at(-1) === 0, 'with plan alerts off, nothing fires');
 
-  const on = await run(sample, { source: plan({ ...base, alerts: true }) });
+  const on = await run(sample, { source: plan({ ...base, alerts: true }), alertMode: 'historical' });
   const fired = ser(on, 't_alFire').at(-1), sup = ser(on, 't_alSup').at(-1);
   check(fired >= 1, `PLANNING fires on the entry touch (${fired} fired)`);
   check(fired === 1, 'exactly once — the level did not move, so re-touching it is a duplicate');
@@ -811,11 +814,11 @@ export async function alertChecks() {
   // ACTIVE watches the exits instead. Firing entry alerts on a position you are
   // already in would be noise; firing stop alerts on a trade you have not
   // entered would be a lie.
-  const act = await run(sample, { source: plan({ ...base, alerts: true, stage: 'Active' }) });
+  const act = await run(sample, { source: plan({ ...base, alerts: true, stage: 'Active' }), alertMode: 'historical' });
   check(ser(act, 't_alFire').at(-1) >= 1, 'ACTIVE fires on stop or target touches');
 
   // The R ladder is opt-in, because three more levels is three times the noise.
-  const withR = await run(sample, { source: plan({ ...base, alerts: true, stage: 'Active', alertR: true }) });
+  const withR = await run(sample, { source: plan({ ...base, alerts: true, stage: 'Active', alertR: true }), alertMode: 'historical' });
   check(ser(withR, 't_alFire').at(-1) >= ser(act, 't_alFire').at(-1),
     `opting into 1R/2R/3R can only add alerts (${ser(act, 't_alFire').at(-1)} → ${ser(withR, 't_alFire').at(-1)})`);
 
@@ -842,7 +845,7 @@ export async function alertChecks() {
     'by default a level is judged on the confirmed bar; judging the forming bar is an explicit choice');
 
   // The 4H context alerts keep v1.0's timing; one call now lists every event of the bar.
-  check(/alert\(array\.join\(barAll, " \+ "\), alert\.freq_once_per_bar_close\)/.test(RAW), 'the confirmed 4H context alerts are still sent at the bar close');
+  check(/alert\(array\.join\(barAll, " \+ "\), alert\.freq_all\)/.test(RAW) && /^conf = newCtx and barstate\.isconfirmed$/m.test(RAW), 'the confirmed 4H context alerts are still sent at the bar close');
 }
 
 // ---------------------------------------------------------------------------
@@ -956,7 +959,8 @@ export async function uxChecks() {
   check(Math.abs(g('t_target') - (sample[i].close + 2 * (sample[i].close - STOP))) < 1e-6, 'default target is 2R — no target mode to choose');
   check(Math.abs(g('t_riskBudget') - 100) < 1e-9, 'default risk is 1% of a 10,000 account — no risk mode to choose');
   check(bser(bare, 'planActive')[i] === 0, 'a new plan is PLANNING — no stage to choose');
-  check(Math.abs(g('t_actRisk') - 100) < 1e-6 && g('t_costStop') > 0, 'costs are in the sizing by default, because leaving them out flatters the size');
+  // The whole budget, less what rounding the size down to 0.001 gives back.
+  check(Math.abs(g('t_actRisk') - Math.floor(100 / g('t_riskPerUnit') / 0.001 + 1e-9) * 0.001 * g('t_riskPerUnit')) < 1e-6 && g('t_costStop') > 0, 'costs are in the sizing by default, because leaving them out flatters the size');
   check(fin(ser(bare, 't_qty')).length > 0, 'and a direction plus a stop is enough to produce a position size');
 
   // ---- no stop, no size ----------------------------------------------------

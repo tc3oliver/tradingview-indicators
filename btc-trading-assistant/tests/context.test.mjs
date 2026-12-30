@@ -688,7 +688,7 @@ function sourceChecks() {
   check(loose.length === 0, `every requested value is the previous bar's (${loose.join(' | ') || 'all offset by [1]'})`);
   check(!/\bisLTF\b/.test(code), 'no chart-timeframe switch remains between a live and a closed reading');
   check(!/int\(time\[1\]\)/.test(code), 'bar time is requested through ctxT()[1], which the offline runtime resolves correctly');
-  check(/^conf = newCtx and barstate\.isconfirmed$/m.test(code) && (code.match(/alert\(array\.join\(barAll, \" \+ \"\), alert\.freq_once_per_bar_close\)/g) ?? []).length === 1,
+  check(/^conf = newCtx and barstate\.isconfirmed$/m.test(code) && (code.match(/alert\(array\.join\(barAll, \" \+ \"\), alert\.freq_all\)/g) ?? []).length === 1,
     'context events are sent and recorded once, at the close of the chart bar that first shows the new 4H bar');
 }
 

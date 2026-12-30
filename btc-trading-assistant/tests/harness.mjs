@@ -70,8 +70,9 @@ export const setInput = (src, decl, from, to, name) =>
 // declaration — testable at other values without being tunable in production.
 export const setConst = (src, name, v) =>
   rewrite(src, new RegExp(`^${name}(\\s*)= [^\\n]+$`, 'm'), `${name}$1= ${v}`, `const ${name}`);
-// The offline runtime returns na for syminfo.pointvalue, syminfo.mincontract
-// and syminfo.mintick, and always reports a standard chart. Each of those is
+// The offline runtime returns na for syminfo.pointvalue and syminfo.mintick (and
+// for syminfo.mincontract on a symbol SYMBOLS below does not know), and always
+// reports a standard chart. Each of those is
 // read at exactly ONE site in main.pine, deliberately, so the value can be
 // substituted there. What is
 // under test is the GUARD, and the guard is downstream of the substitution.
@@ -115,6 +116,16 @@ export const STOP = Math.floor(Math.min(...rows.map((r) => r.low)) * 0.95 / 100)
 export const DIST = Math.max(100, Math.round(STOP / 29 / 100) * 100);
 export const ENTRY = STOP + DIST;
 export const TARGET = ENTRY + 2.5 * DIST;
+
+// What TradingView itself reports for these symbols, read on a live chart. The
+// perpetual's mincontract is finer than the 0.001 its exchange accepts. This
+// provider used to leave mincontract out, so the script saw na, every planned size
+// was unrounded, and no test could see a size the exchange refuses.
+export const SYMBOLS = {
+  'BTCUSDT.P': { basecurrency: 'BTC', mincontract: 0.000001 },
+  'BTCUSDT': { basecurrency: 'BTC', mincontract: 0.00001 },
+  'ETHUSDT': { basecurrency: 'ETH' },
+};
 
 const H4 = 4 * 3600_000;
 const bar = (t, o, h, l, c, v) => ({
@@ -183,6 +194,8 @@ export function makeProvider(byTf, opts = {}) {
       return {
         ticker: id, name: id, type: 'crypto', currency: isOI ? (opts.oiCurrency ?? 'NONE') : 'USDT',
         basecurrency: 'BTC', timezone: 'Etc/UTC', minmov: 1, pricescale: 100,
+        // opts.sym describes another chart symbol over the same bars.
+        ...SYMBOLS[String(id).split(':').pop()], ...(isOI ? {} : opts.sym),
       };
     }
   })();
@@ -197,14 +210,108 @@ export function makeProvider(byTf, opts = {}) {
 const ran = new Map();
 export const run = (src, opts = {}) => {
   const key = createHash('sha256').update(JSON.stringify([src, { ...opts, source: opts.source ?? BASE }])).digest('hex');
-  if (!ran.has(key)) ran.set(key, runOnce(src, opts));
+  if (!ran.has(key)) ran.set(key, opts.alertMode && !opts.closes ? onceAndTwice((closes) => runOnce(src, { ...opts, closes })) : runOnce(src, opts));
   return ran.get(key);
 };
+
+// THE CLOSE OF A BAR IS EXECUTED TWICE. Measured on running TradingView alerts of this
+// script: every confirmed bar, two executions a few milliseconds apart. varip state
+// written by the first is there for the second. So every run whose alerts are read is
+// done with one closing execution per bar and with two, and nothing may differ: not a
+// message, a plotted value, a panel row or a varip value. opts.closes asks for one
+// number of executions and no comparison. run.mjs reports the outcome as a check.
+export const twice = { runs: 0, differ: [] };
+const onceAndTwice = async (go) => {
+  const [one, two] = [await go(1), await go(2)], a = stateOf(one), b = stateOf(two);
+  const bad = Object.keys(a).filter((k) => a[k] !== b[k]);
+  twice.runs += 1;
+  // Any other frequency makes the offline runtime drop the second call, so the two runs
+  // would agree whatever the script does. What TradingView does with it is not known.
+  const limited = [...new Set(two.alerts.map((x) => x.freq))].filter((f) => f !== 'alert.freq_all');
+  if (limited.length) twice.differ.push(`run ${twice.runs}: sent with ${limited.join(', ')}`);
+  if (bad.length) twice.differ.push(`run ${twice.runs}: ${bad.map((k) => `${k} ${a[k].slice(0, 160)} / ${b[k].slice(0, 160)}`).join('; ')}`);
+  return two;
+};
+const stateOf = (c) => ({
+  messages: JSON.stringify(c.sent ?? c.alerts.map((x) => [x.bar_index, x.message])),
+  panel: readTable(c).join('\n'),
+  ...Object.fromEntries(Object.keys(c.plots).filter((k) => !k.startsWith('__')).map((k) => [k, JSON.stringify(ser(c, k))])),
+  // loadAt is the clock at the load.
+  ...Object.fromEntries(c.varip().filter(([k]) => !k.endsWith('_loadAt')).map(([k, s]) => [k, JSON.stringify(s.data.at(-1)?.array ?? s.data.at(-1) ?? null)])),
+});
+
 const runOnce = async (src, opts) => {
   const byTf = { '240': buildSeries(src, opts), ...(opts.byTf ?? {}) };
   const p = new PineTS(makeProvider(byTf, opts), opts.chart ?? CHART, opts.tf ?? '240', src.length);
   if (opts.alertMode) p.setAlertMode(opts.alertMode);
-  return p.run(opts.source ?? BASE);
+  if (!opts.closes) return p.run(opts.source ?? BASE);
+  const source = opts.source ?? BASE;
+  const held = keepVarip(p, source), execute = p._executeIterations.bind(p), init = p._initializeContext.bind(p);
+  p._initializeContext = (...a) => { const c = init(...a); Object.defineProperty(c.pine.barstate, 'isrealtime', { get: () => true }); return c; };
+  p._executeIterations = async (c, code, from, to) => {
+    for (let k = from; k < to; k++) {
+      const snap = p._snapshotVarState(c), undraw = plotMark(c);
+      await execute(c, code, k, k + 1);
+      // The first bar has no state before it to go back to.
+      if (k === 0 || opts.closes < 2 || p.closeTime[k] > Date.now()) continue;
+      undoBar(p, c, k, snap, undraw);
+      await execute(c, code, k, k + 1);
+    }
+  };
+  const ctx = await p.run(source);
+  ctx.varip = () => held(ctx);
+  return ctx;
+};
+
+// Bar k as it was before its execution, on the same data.
+const undoBar = (p, c, k, snap, undraw) => {
+  p._restoreVarState(c, snap);
+  for (const s of new Set(Object.values(c.data))) if (Array.isArray(s?.data)) s.data.pop();
+  for (const s of Array.isArray(c.result) ? [c.result] : Object.values(c.result ?? {})) if (Array.isArray(s)) s.pop();
+  undraw();
+  c.rollbackDrawings(k);
+};
+
+// Every execution adds a point to every plot. This cuts them back to where they were.
+const plotMark = (c) => {
+  const was = Object.values(c.plots).filter((x) => Array.isArray(x.data)).map((x) => [x.data, x.data.length]);
+  return () => { for (const [d, n] of was) d.length = n; };
+};
+
+// The offline runtime can undo a bar and run it again, but rolls `varip` back
+// like `var`. Here every name the SOURCE declares varip keeps its value, which is
+// the one difference Pine defines between them — so declaring one `var` instead
+// changes what these tests see. A `var` array is rolled back by its contents too,
+// which the runtime alone does not do. Returns the varip series of a context.
+const keepVarip = (p, source) => {
+  const names = [...source.matchAll(/^varip\s+[\w<>]+\s+(\w+)\s*=/gm)].map((m) => m[1]);
+  const held = (c) => ['var', 'let'].flatMap((k) => Object.entries(c[k] ?? {})).filter(([k]) => names.some((n) => k === n || k.endsWith(`_${n}`)));
+  const scopes = (c) => [c, ...(c.lctx?.values() ?? [])];
+  const slots = (c) => scopes(c).flatMap((x) => ['const', 'var', 'let', 'params'].flatMap((k) => Object.entries(x[k] ?? {}).map(([name, s]) => [x[k], name, s])));
+  const seriesOf = (c) => slots(c).filter(([,, s]) => Array.isArray(s?.data) || Array.isArray(s));
+  const kept = (c) => held(c).map(([, s]) => s);
+  const snapshot = p._snapshotVarState.bind(p), restore = p._restoreVarState.bind(p);
+  p._snapshotVarState = (c) => {
+    const keep = kept(c);
+    const arrays = scopes(c).flatMap((x) => Object.values(x.var ?? {})).filter((s) => !keep.includes(s)).map((s) => s.data?.at(-1)).filter((a) => Array.isArray(a?.array));
+    return Object.assign(snapshot(c), { arrays: arrays.map((a) => [a, a.array.slice()]), known: new Set(seriesOf(c).map(([,, s]) => s)),
+      plain: slots(c).filter(([,, s]) => Array.isArray(s)).map(([,, s]) => [s, s.length, s.at(-1)]) });
+  };
+  p._restoreVarState = (c, snap) => {
+    const keep = kept(c).map((s) => [s, s.data.at(-1)]);
+    restore(c, snap);
+    // A branch entered for the first time on the undone bar left series the runtime does not undo.
+    if (snap) for (const [at, name, s] of seriesOf(c)) if (!snap.known.has(s)) delete at[name];
+    // Nor does it undo the ones it keeps as plain arrays, such as f()[1].
+    for (const [s, n, v] of snap?.plain ?? []) { s.length = n; if (n) s[n - 1] = v; }
+    for (const [a, was] of snap?.arrays ?? []) a.array = was.slice();
+    for (const [s, v] of keep) s.data[s.data.length - 1] = v;
+  };
+  return (c) => {
+    const found = held(c);
+    if (names.length !== found.length) throw new Error(`${names.length} varip names in the source, ${found.length} found in the runtime — fix the harness`);
+    return found;
+  };
 };
 
 // ------------------------------------------------------------- accessors ----
@@ -343,13 +450,11 @@ export function branchTypeLint(text) {
 // row with the last row's time updates that bar; a later one opens the next.
 // opts.onTick(ctx, i) reads the state between ticks, so one run serves several checks.
 //
-// The offline runtime can undo a bar and run it again, but rolls `varip` back
-// like `var`. Here every name the SOURCE declares varip keeps its value, which is
-// the one difference Pine defines between them — so declaring one `var` instead
-// changes what these tests see. A `var` array is rolled back by its contents too,
-// which the runtime alone does not do. This models the documented rollback; it is not a
-// recording of TradingView.
-export const runLive = async (src, ticks, opts = {}) => {
+// This models the documented rollback (see keepVarip); it is not a recording of
+// TradingView. A confirmed tick is executed once and, in a second run, twice.
+export const runLive = (src, ticks, opts = {}) => (opts.closes ? liveOnce(src, ticks, opts)
+  : onceAndTwice((closes) => liveOnce(src, ticks, { ...opts, closes, onTick: closes === 2 ? opts.onTick : undefined })));
+const liveOnce = async (src, ticks, opts) => {
   const source = opts.source ?? BASE;
   const candle = (r) => buildSeries([r], opts)[CHART][0];
   const p = new PineTS(makeProvider({ 240: buildSeries(src, opts) }, opts), CHART, '240', src.length);
@@ -365,28 +470,13 @@ export const runLive = async (src, ticks, opts = {}) => {
     };
     return c;
   };
-  const varip = [...source.matchAll(/^varip\s+[\w<>]+\s+(\w+)\s*=/gm)].map((m) => m[1]);
-  const held = (c) => ['var', 'let'].flatMap((k) => Object.entries(c[k] ?? {}))
-    .filter(([k]) => varip.some((n) => k === n || k.endsWith(`_${n}`))).map(([, s]) => s);
-  const snapshot = p._snapshotVarState.bind(p), restore = p._restoreVarState.bind(p);
-  p._snapshotVarState = (c) => {
-    const kept = held(c);
-    const arrays = Object.values(c.var ?? {}).filter((s) => !kept.includes(s)).map((s) => s.data?.at(-1)).filter((a) => Array.isArray(a?.array));
-    return Object.assign(snapshot(c), { arrays: arrays.map((a) => [a, a.array.slice()]) });
-  };
-  p._restoreVarState = (c, snap) => {
-    const keep = held(c).map((s) => [s, s.data.at(-1)]);
-    restore(c, snap);
-    for (const [a, was] of snap?.arrays ?? []) a.array = was.slice();
-    for (const [s, v] of keep) s.data[s.data.length - 1] = v;
-  };
+  const held = keepVarip(p, source);
   const ctx = await p.run(source);
-  if (varip.length !== held(ctx).length) throw new Error(`runLive: ${varip.length} varip names in the source, ${held(ctx).length} found in the runtime — fix the harness`);
+  ctx.varip = () => held(ctx);
   ctx.sent = []; // messages sent, by tick
   for (const { row, isnew = false, confirmed = false } of ticks) {
-    const before = ctx.alerts.length;
+    const before = ctx.alerts.length, c = candle(row), undraw = plotMark(ctx), at = p.data.length - 1;
     Object.assign(now, { isrealtime: true, isnew, isconfirmed: confirmed });
-    const c = candle(row), at = p.data.length - 1;
     if (c.openTime === p.data[at].openTime) {
       p._updateMarketData = async () => { p._replaceCandle(at, c); return { newCandles: 0, updatedLastCandle: true }; };
       await p.updateTail(ctx);
@@ -395,6 +485,12 @@ export const runLive = async (src, ticks, opts = {}) => {
       p._appendCandle(c);
       ctx.length = p.data.length; ctx.dataVersion = (ctx.dataVersion || 0) + 1;
       await p._executeIterations(ctx, p._transpiledCode, at + 1, at + 2);
+    }
+    for (let n = 1; confirmed && n < opts.closes; n++) {
+      const k = p.data.length - 1;
+      now.isnew = false;
+      undoBar(p, ctx, k, ctx._varSnapshot, undraw);
+      await p._executeIterations(ctx, p._transpiledCode, k, k + 1);
     }
     ctx.sent.push(ctx.alerts.slice(before).map((x) => x.message));
     opts.onTick?.(ctx, ctx.sent.length - 1);

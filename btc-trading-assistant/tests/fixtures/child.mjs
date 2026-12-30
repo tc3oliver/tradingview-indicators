@@ -11,5 +11,6 @@ if (how === 'passes, hangs') { await send(full); hang(); }
 if (how === 'fails, hangs') { await send({ ...full, fail: 1, failures: ['a check'] }); hang(); }
 if (how === 'half a result, hangs') { await send({ pass: 3 }); hang(); }
 if (how === 'passes, exits 1') { await send(full); process.exit(1); }
+if (how === 'hangs') hang();
 if (how === 'no result') process.exit(0);
 if (how === 'dies') process.kill(process.pid, 'SIGKILL');

@@ -22,7 +22,7 @@ the item says otherwise.
 | 2 | Add it to `BINANCE:BTCUSDT.P` on 5m, 15m, 1H and 4H | The panel appears on each, with a reading in `MARKET`, `VOLATILITY`, `POSITIONING` and `30D RANGE`. **5m is not called supported until this passes** |
 | 3 | Switch the chart to 1D | The script stops with an error that names the supported timeframes |
 | 4 | On a long 5m chart, load the script, then pan and zoom | No timeout, no `max_bars_back` error, and panning is as smooth as with another indicator. Record the load time |
-| 5 | On Diagnostics, read `Instrument` | `pointvalue` is 1; `mintick` and `mincontract` match the exchange's tick and order step; the state is `LINEAR` |
+| 5 | On Diagnostics, read `Instrument` | `pointvalue` is 1 and `mintick` matches the exchange's tick. `TradingView mincontract` is what TradingView reports: 0.000001 on `BINANCE:BTCUSDT.P`, finer than the exchange's 0.001. `step used` is 0.001 there. The state is `LINEAR` |
 | 6 | On Market detail, read `DATA HEALTH` | `Reference`, `Spot` and `Open interest` name the three default symbols and read `FRESH`. Open interest is not rejected as USD |
 
 ## Upgrade from 1.x
@@ -95,12 +95,12 @@ Rare. Look for a past exchange outage, use bar replay, and record `not found` wh
 |---|---|---|
 | 40 | Plan a long and a short with the stop on the correct side, then on the wrong side | The correct side gives a size. The wrong side gives a message and no size |
 | 41 | Type entry, stop and target prices that are half a tick off | Entry and target round half a tick up. The stop rounds away from the entry. A price already on the tick does not move |
-| 42 | Compare the planned size with the exchange's order ticket | A multiple of the order step that the ticket accepts |
-| 43 | Set `Risk (%)` so small that the size is below one step | `BELOW MINIMUM ORDER` as a warning, and no size or loss |
+| 42 | Compare the planned size with the exchange's order ticket | On a BTC perpetual or dated contract with `Quantity step` at 0, a multiple of 0.001 that the ticket accepts, and Plan detail says `BTC default step 0.001`. On BTC spot the step is TradingView's, marked `UNCONFIRMED` |
+| 43 | Set `Risk (%)` so small that the size is below one step | `BELOW MINIMUM ORDER` as a warning, and no size or loss. On `BINANCE:BTCUSDT.P`: equity 10, risk 0.05%, long, entry 48,400, stop 47,600. The warning calls 0.001 BTC the default step and names `Quantity step` |
 | 44 | Set `Position leverage` and compare with your exchange's isolated-margin liquidation price | Close, and labelled an estimate. Record the difference |
 | 45 | Switch on `Position opened` with no fill or quantity, then type both | First `SET ACTUAL FILL PRICE AND QUANTITY`, then `ACTIVE` with live P&L |
 | 46 | Open Heikin Ashi and Renko charts with a live entry, with an ATR stop, and with a typed entry and stop | The first two are not sized. The third is. The warning is on every one, and market readings do not change |
-| 47 | Open an inverse (coin-margined) contract | The plan is blocked and says why. No false warning appears on a linear perpetual |
+| 47 | Open `BINANCE:BTCUSD.P`, a dated BTC contract quoted in USD, and `CME:BTC1!`. Then a USDT perpetual, a USDC perpetual and `COINBASE:BTCUSD` | The first three are blocked, with the reason and no size, loss or liquidation price. The other three are sized without that warning |
 
 ## Drawings
 
@@ -138,7 +138,7 @@ Create the alert with **Any alert() function call**. Use a small, unimportant pr
 | 63 | A typed planned entry is crossed | One `Entry crossed` message. An entry that follows the market sends nothing |
 | 64 | A level that was crossed in the loaded history is crossed again in real time | One message |
 | 65 | Load the script with price already through the stop | The panel says so and nothing is sent |
-| 66 | Then let a bar **close** back inside, and price break the stop again | One message. In Intrabar timing, trading back inside **without** closing there does not arm it again |
+| 66 | Then let a bar **close** back inside, and price break the stop again | Nothing on the bar that closes back inside, also not at its close. One message when a later bar breaks the stop. In Intrabar timing, trading back inside **without** closing there does not arm it again |
 | 67 | Change the stop in the settings and let the **old** level trade | The old alert's message shows the old stop and quantity. The panel says to recreate the alert |
 | 68 | A gap over the stop | The message says `gapped through` |
 | 69 | Wait until the forming bar has a wick through a price, set the stop there, and create the alert | Nothing is sent for that wick, at either timing, also not when the bar closes |
@@ -166,8 +166,9 @@ Create the alert with **Any alert() function call**. Use a small, unimportant pr
   and 4H, with missing, repeated, late and zero-priced bars.
 - **No repainting**: more data never changes a settled reading, and the forming 4H
   bar is never read.
-- **Alerts**: the messages actually sent, including several updates of one bar. The
-  rollback between updates is a model built from TradingView's documentation.
+- **Alerts**: the messages actually sent, including several updates of one bar, with
+  the close of every bar executed once and twice. The rollback between updates is a
+  model built from TradingView's documentation.
 - **Screens**: every screen in every stage with the most rows it can have, and the
   statement last.
 - **Earlier versions**: market readings and planner results against the two

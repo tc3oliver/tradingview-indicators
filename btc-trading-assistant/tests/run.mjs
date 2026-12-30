@@ -1,6 +1,6 @@
 import { availableParallelism } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { results } from './harness.mjs';
+import { results, check, twice } from './harness.mjs';
 import { runSection } from './run-section.mjs';
 import { runnerChecks } from './run-section.test.mjs';
 import { datasetChecks } from './dataset.test.mjs';
@@ -11,7 +11,7 @@ import {
   plannerChecks, alertChecks, drawingChecks, uxChecks, geometryChecks,
   scaleAlignmentChecks,
 } from './main.test.mjs';
-import { planScreenChecks, planChecks, planAlertChecks, planLoadChecks } from './plan.test.mjs';
+import { planScreenChecks, planChecks, planAlertChecks, planNonStdChecks, planDecisionChecks, planLoadChecks, planStepChecks, planRerunChecks, planInstrumentChecks } from './plan.test.mjs';
 import { GROUPS } from './context.test.mjs';
 
 // In run order.
@@ -20,17 +20,18 @@ const SECTIONS = {
   timeframeChecks, independenceChecks, dataHonestyChecks, semanticChecks, panelChecks,
   paletteChecks, instrumentChecks, plannerChecks, alertChecks, drawingChecks, uxChecks,
   geometryChecks, scaleAlignmentChecks, planScreenChecks, planChecks,
-  planAlertChecks, planLoadChecks,
+  planAlertChecks, planNonStdChecks, planDecisionChecks, planLoadChecks, planStepChecks, planRerunChecks, planInstrumentChecks,
   // context1, context2, ... numbered as in their headings.
   ...Object.fromEntries(GROUPS.map((g, k) => [`context${k + 1}`, g])),
 };
 
-// `--group=1` or `--group=2` runs half of the sections, for CI: the market context,
-// and everything else. About the same time each. `--list` prints names and runs nothing.
-const groupOf = (name) => (name.startsWith('context') ? '2' : '1');
+// `--group=N` runs part of the sections, for CI: 2 is the market context, 3 the longest
+// plan sections, 1 everything else. `--list` prints names and runs nothing.
+const LONG_PLAN = ['planChecks', 'planAlertChecks', 'planNonStdChecks', 'planDecisionChecks', 'planLoadChecks'];
+const groupOf = (name) => (name.startsWith('context') ? '2' : LONG_PLAN.includes(name) ? '3' : '1');
 const args = process.argv.slice(2);
 const group = args.find((a) => a.startsWith('--group='))?.slice('--group='.length);
-if (group != null && !['1', '2'].includes(group)) { console.error(`no such group: ${group} (1, 2)`); process.exit(2); }
+if (group != null && !['1', '2', '3'].includes(group)) { console.error(`no such group: ${group} (1, 2, 3)`); process.exit(2); }
 const names = Object.keys(SECTIONS).filter((n) => group == null || groupOf(n) === group);
 if (args.includes('--list')) { console.log(names.join('\n')); process.exit(0); }
 
@@ -39,6 +40,7 @@ const only = args.find((a) => !a.startsWith('--group='));
 if (only) {
   if (!SECTIONS[only]) { console.error(`no such section: ${only} (${Object.keys(SECTIONS).join(', ')})`); process.exit(2); }
   await SECTIONS[only]();
+  if (twice.runs) check(twice.differ.length === 0, `${twice.runs} alert runs repeated with every bar's close executed twice: the same messages, values, panel and varip state${twice.differ.map((d) => `\n       ${d}`).join('')}`);
   // The callback, so the process does not exit with the report half sent.
   if (process.send) await new Promise((ok) => process.send({ ...results, rss: process.resourceUsage().maxRSS }, ok));
   process.exit(results.fail ? 1 : 0);
@@ -63,8 +65,9 @@ const total = { pass: 0, fail: 0, failures: [], known: [] };
 const self = fileURLToPath(import.meta.url);
 const started = Date.now();
 
-// By far the longest section goes first, so the run does not end waiting for it alone.
-const order = names.map((_, k) => k).sort((a, b) => (names[b] === 'planChecks') - (names[a] === 'planChecks'));
+// The longest sections go first, so the run does not end waiting for one alone.
+const first = (k) => ['planChecks', 'planLoadChecks'].includes(names[k]);
+const order = names.map((_, k) => k).sort((a, b) => first(b) - first(a));
 const atOnce = Number(process.env.SECTIONS_AT_ONCE ?? Math.min(4, availableParallelism()));
 if (!(atOnce >= 1)) throw new Error(`SECTIONS_AT_ONCE must be 1 or more, got ${process.env.SECTIONS_AT_ONCE}`);
 const done = [];

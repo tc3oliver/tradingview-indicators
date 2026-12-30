@@ -191,10 +191,22 @@ just happened.
 - Entry, stop and target are snapped to the tick before anything is computed, so
   size, risk, drawing, alert and panel use one set of prices. The stop rounds
   away from entry. The average fill is never rounded.
-- The planned quantity is rounded down to the exchange's order step and the loss,
-  notional and cost are recomputed from it. Below one step the panel says the
-  order cannot be placed and shows no position. With no step reported it says
-  `STEP UNKNOWN`; `Quantity step` lets you supply one.
+- The planned quantity is rounded down to an order step and the loss, notional and
+  cost are recomputed from it. Below one step the panel says the order cannot be
+  placed and shows no position. The step is `Quantity step` if you type one. At 0:
+  - on a BTC perpetual or dated contract, 0.001, or the step TradingView reports if
+    that is larger. For `BINANCE:BTCUSDT.P` TradingView reports 0.000001, and Binance
+    takes 0.001;
+  - on anything else, BTC spot included, the step TradingView reports, marked
+    `UNCONFIRMED`. With none reported the size is unrounded and says `STEP UNKNOWN`.
+- Plan detail shows the step and where it comes from. Diagnostics shows the reported
+  step and the used one apart.
+- **Coin-margined contracts are no longer sized.** The check read only the point value,
+  and TradingView reports 1 for `BINANCE:BTCUSD.P` as it does for a linear contract, so
+  a size and a loss were shown that were both wrong. Every perpetual or dated crypto
+  contract quoted in USD is now refused: no size, P&L, liquidation price or plan alert.
+  A few linear USD contracts are refused with them. USDT and USDC contracts and USD
+  spot are sized as before, and market readings do not change.
 - A custom target on the wrong side of entry says so instead of going blank.
 - Entry and target always round half a tick up. On a 0.1 tick, 59999.95 became
   59999.9 because the division lands just under the half. The stop still rounds
@@ -220,6 +232,12 @@ just happened.
   and is not sent as a new event. It is re-armed when a realtime bar closes back
   on the untouched side, so a stop that is recovered and then broken again does
   alert. Stop, target and 1R / 2R / 3R all behave this way.
+- The bar that re-arms a level never counts as crossing it. TradingView was measured
+  executing this script twice at the close of a bar in a running alert. The second
+  execution reported the stop on the bar that had just closed back inside it, and the
+  real crossing after that sent nothing. A level now needs a later bar than the one
+  that re-armed it.
+- A market alert is sent, and a repeated crossing is counted, at most once per closed bar.
 - The bar that was forming when the script loaded is judged only on what trades
   after the load. Loading, or changing any setting, used to report a wick from
   earlier in that bar as a new crossing. Bars that open later are still judged on
