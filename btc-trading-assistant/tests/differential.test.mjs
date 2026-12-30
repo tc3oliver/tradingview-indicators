@@ -337,7 +337,8 @@ export async function plannerDifferential() {
   let compared = 0, planned = 0;
   for (const c of CASES) {
     const [A, B] = await Promise.all([
-      run(rows, { source: applyPlan(BASE, c, true) }),
+      // v1.0 never rounded a size, so the comparison is on a symbol with no known step.
+      run(rows, { source: applyPlan(BASE, c, true), sym: { ticker: 'BTCUSDT', mincontract: NaN } }),
       run(rows, { source: applyPlan(BASELINE_PLANNER, c, false) }),
     ]);
 

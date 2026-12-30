@@ -1,6 +1,6 @@
 import { availableParallelism } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { results } from './harness.mjs';
+import { results, check, twice } from './harness.mjs';
 import { runSection } from './run-section.mjs';
 import { runnerChecks } from './run-section.test.mjs';
 import { datasetChecks } from './dataset.test.mjs';
@@ -11,7 +11,7 @@ import {
   plannerChecks, alertChecks, drawingChecks, uxChecks, geometryChecks,
   scaleAlignmentChecks,
 } from './main.test.mjs';
-import { planScreenChecks, planChecks, planAlertChecks, planLoadChecks } from './plan.test.mjs';
+import { planScreenChecks, planChecks, planAlertChecks, planLoadChecks, planStepChecks, planRerunChecks, planInstrumentChecks } from './plan.test.mjs';
 import { GROUPS } from './context.test.mjs';
 
 // In run order.
@@ -20,7 +20,7 @@ const SECTIONS = {
   timeframeChecks, independenceChecks, dataHonestyChecks, semanticChecks, panelChecks,
   paletteChecks, instrumentChecks, plannerChecks, alertChecks, drawingChecks, uxChecks,
   geometryChecks, scaleAlignmentChecks, planScreenChecks, planChecks,
-  planAlertChecks, planLoadChecks,
+  planAlertChecks, planLoadChecks, planStepChecks, planRerunChecks, planInstrumentChecks,
   // context1, context2, ... numbered as in their headings.
   ...Object.fromEntries(GROUPS.map((g, k) => [`context${k + 1}`, g])),
 };
@@ -39,6 +39,7 @@ const only = args.find((a) => !a.startsWith('--group='));
 if (only) {
   if (!SECTIONS[only]) { console.error(`no such section: ${only} (${Object.keys(SECTIONS).join(', ')})`); process.exit(2); }
   await SECTIONS[only]();
+  if (twice.runs) check(twice.differ.length === 0, `${twice.runs} alert runs repeated with every bar's close executed twice: the same messages, values, panel and varip state${twice.differ.map((d) => `\n       ${d}`).join('')}`);
   // The callback, so the process does not exit with the report half sent.
   if (process.send) await new Promise((ok) => process.send({ ...results, rss: process.resourceUsage().maxRSS }, ok));
   process.exit(results.fail ? 1 : 0);

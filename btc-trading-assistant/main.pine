@@ -194,7 +194,7 @@ tgtR       = input.float(2.0, "Target (R)", minval = 0.25, maxval = 20, step = 0
 G_ADVR = "Advanced — risk"
 riskCash     = input.float(0.0, "Fixed cash risk ($, 0 = use Risk %)", minval = 0, group = G_ADVR, active = planOn, tooltip = "0: risk is Risk (%) of account equity. Any other value: this flat amount, whatever the account is worth.")
 maxLev       = input.float(1.0, "Max exposure (x equity)", minval = 0.1, maxval = 10, step = 0.5, group = G_ADVR, active = planOn, tooltip = "Caps position notional. When the stop is very tight, an uncapped size would demand leverage; the cap keeps the size inside what you actually allow. When it binds, the panel says SIZE CAPPED and shows the risk you are ACTUALLY taking beside the one you asked for.")
-qtyStepIn    = input.float(0.0, "Quantity step (0 = from the exchange)", minval = 0, group = G_ADVR, active = planOn, tooltip = "The smallest quantity increment you can order. A planned size is rounded DOWN to it, and a size below one step is reported as not orderable.\n\n0 uses what TradingView reports for this symbol. If it reports nothing the panel says STEP UNKNOWN and the size is left unrounded — type your exchange's step here (0.001 on Binance BTCUSDT perpetual at the time of writing).")
+qtyStepIn    = input.float(0.0, "Quantity step (0 = automatic)", minval = 0, group = G_ADVR, active = planOn, tooltip = "The smallest quantity increment you can order. A planned size is rounded DOWN to it, and a size below one step is reported as not orderable.\n\n0 on a BTC perpetual or dated contract: 0.001, or the step TradingView reports if that is larger. 0.001 is Binance's step at the time of writing; TradingView reports a finer one there, which the exchange refuses.\n\n0 on anything else, BTC spot included: what TradingView reports, marked unconfirmed. If it reports nothing the panel says STEP UNKNOWN and the size is left unrounded.\n\nCheck your exchange's own step and type it here if it differs.")
 // LEVERAGE IS OPTIONAL AND OFF. Sizing never needs it: the size comes from the
 // risk budget and the stop. Filled in, it answers two questions and no more —
 // how much margin the position ties up, and whether the stop sits beyond the
@@ -1296,6 +1296,10 @@ statusEvent(name, st, confirmed) =>
 // the first chart bar of the new 4H period. One 4H bar produces at most one
 // event of each kind.
 conf = newCtx and barstate.isconfirmed
+// The bar the last market alert was sent on: one call per bar, however many times its
+// close is executed. varip, because a `var` is rolled back before each execution, and
+// written in real time only: the load runs the same bar as history and sends nothing.
+varip int mktSentT = 0
 seRef  = statusEvent("Reference", refStat, conf)
 seSpot = statusEvent("Spot", spotStat, conf)
 seOi   = statusEvent("Open interest", oiStat, conf)
@@ -1323,7 +1327,9 @@ if conf
     if str.length(seOi) > 0
         fire(seOi)
     barAll = array.concat(barFail, barRest)
-    if array.size(barAll) > 0
+    if array.size(barAll) > 0 and time > mktSentT
+        if barstate.isrealtime
+            mktSentT := time
         alert(array.join(barAll, " + "), alert.freq_once_per_bar_close)
 
 // The trackers are advanced AFTER the events that read them, so a transition is
@@ -1425,8 +1431,17 @@ else
 // instrument, so an absent or non-positive value is treated as unknown and
 // allowed through. That is deliberate: a false rejection on a correct chart is
 // worse than the warning it replaces.
+//
+// The point value does not catch a coin-margined crypto contract: TradingView reports 1
+// for those too, and no field it reports tells them from a linear one. What they share
+// is a USD quote, so a crypto DERIVATIVE quoted in USD is not sized. A few linear ones
+// are refused with them, and the warning says "may be". The type is "crypto" for spot
+// and derivatives alike, so a derivative is a ".P" ticker or one that expires.
 pointVal = syminfo.pointvalue
-linearOK = na(pointVal) or pointVal <= 0 ? true : math.abs(pointVal - 1.0) < 1e-9
+tickU    = str.upper(syminfo.ticker)
+isDeriv  = syminfo.type == "crypto" and (str.endswith(tickU, ".P") or not na(syminfo.expiration_date))
+maybeInv = isDeriv and syminfo.currency == "USD"
+linearOK = not maybeInv and (na(pointVal) or pointVal <= 0 ? true : math.abs(pointVal - 1.0) < 1e-9)
 
 // A non-standard chart type — Heikin Ashi, Renko, Line Break, Kagi, Point &
 // Figure — does not plot real prices. Its `close` is a synthetic construction,
@@ -1439,7 +1454,6 @@ stdChart = chart.is_standard
 // The context is BTC whatever chart you are on, which is a feature — but if the
 // chart is not BTC then the plan and the context describe two different markets,
 // and saying so is better than letting someone read them as one thing.
-tickU    = str.upper(syminfo.ticker)
 chartBTC = str.contains(tickU, "BTC") or str.contains(tickU, "XBT")
 
 // ================================================== 19. the trade plan =======
@@ -1554,12 +1568,19 @@ lossPerUnit = planOK ? stopDist + costEntryU + costStopU : na
 riskBudget = riskCash > 0 ? riskCash : equity * riskPct / 100.0
 
 // --- quantity ----------------------------------------------------------------
-// The exchange takes orders in steps. TradingView reports one number for it and
-// this uses it as both the step and the minimum; the user can override it, and
-// when neither exists the size is left unrounded and labelled as such.
+// The exchange takes orders in steps, and the step is used as the minimum too. A
+// typed one always wins. The one TradingView reports can be finer than the exchange
+// accepts: 0.000001 on Binance's BTC perpetual, which takes 0.001. So a BTC derivative
+// never goes below 0.001 by itself — where a finer order is possible the size is only
+// a little smaller. Anywhere else the reported step is used and called unconfirmed,
+// and with none reported the size is left unrounded and labelled as such.
+BTC_STEP  = 0.001
 minQty    = syminfo.mincontract
-qtyStep   = qtyStepIn > 0 ? qtyStepIn : (na(minQty) or minQty <= 0 ? na : minQty)
+tvStep    = na(minQty) or minQty <= 0 ? na : minQty
+stepDef   = qtyStepIn <= 0 and isDeriv and syminfo.basecurrency == "BTC" and nz(tvStep) <= BTC_STEP
+qtyStep   = qtyStepIn > 0 ? qtyStepIn : stepDef ? BTC_STEP : tvStep
 stepKnown = not na(qtyStep)
+stepDoubt = qtyStepIn <= 0 and not stepDef
 
 qtyRaw = planOK ? riskBudget / lossPerUnit : na
 qtyCap = planOK ? maxLev * equity / entryPx : na
@@ -1704,7 +1725,8 @@ liqWarn = levOn and not na(liqPx) and (isLong ? stopNow <= liqPx : stopNow >= li
 //  6. A level price is already through when the script loads is reported on the
 //     panel and is not a new event — until a realtime bar CLOSES back on the
 //     untouched side. Then it is an ordinary level again, and the next crossing
-//     is sent once.
+//     ON A LATER BAR is sent once. On that bar itself the level is never crossed,
+//     however many times the bar is executed.
 //  7. The bar that was already forming when the script loaded is judged only on
 //     what trades after the load. Its high and low also hold what happened before
 //     anyone was watching, and a wick from then is not news. A bar that opens
@@ -1792,6 +1814,13 @@ varip bool preTgt  = false
 varip bool preR1   = false
 varip bool preR2   = false
 varip bool preR3   = false
+// The time of the bar whose close made the level ordinary again. That bar's own range
+// still reaches through the level, so only a LATER bar can cross it.
+varip int armStop = 0
+varip int armTgt  = 0
+varip int armR1   = 0
+varip int armR2   = 0
+varip int armR3   = 0
 if alLoad
     preStop := planOK and planActive and advPast(stopNow, livePx)
     preTgt  := planOK and planActive and tgtOK and favPast(tgtPx, livePx)
@@ -1817,11 +1846,11 @@ varip bool sentR3    = false
 prevC    = alLoadBar ? loadPx : nz(close[1], open)
 onEntry  = alLoadBar and loadPx == entryPx
 hitEntry = alPlanning and alEval and (onEntry ? barLo < entryPx and barHi > entryPx : math.min(barLo, prevC) <= entryPx and math.max(barHi, prevC) >= entryPx)
-hitStop  = alLive and alEval and not preStop and advHit(stopNow)
-hitTgt   = alLive and alEval and tgtOK and not preTgt and favHit(tgtPx)
-hitR1    = alLive and alEval and alertR and not preR1 and favHit(r1)
-hitR2    = alLive and alEval and alertR and not preR2 and favHit(r2)
-hitR3    = alLive and alEval and alertR and not preR3 and favHit(r3)
+hitStop  = alLive and alEval and not preStop and time > armStop and advHit(stopNow)
+hitTgt   = alLive and alEval and tgtOK and not preTgt and time > armTgt and favHit(tgtPx)
+hitR1    = alLive and alEval and alertR and not preR1 and time > armR1 and favHit(r1)
+hitR2    = alLive and alEval and alertR and not preR2 and time > armR2 and favHit(r2)
+hitR3    = alLive and alEval and alertR and not preR3 and time > armR3 and favHit(r3)
 
 newEntry = hitEntry and not sentEntry
 newStop  = hitStop and not sentStop
@@ -1859,8 +1888,11 @@ if alNew
     sentR1    := sentR1 or newR1
     sentR2    := sentR2 or newR2
     sentR3    := sentR3 or newR3
-// Once per bar, at its close: every update of a bar sees the same crossing again.
-if alDup > 0 and barstate.isconfirmed
+// Once per bar, at the first execution that sees it closed: every execution of a bar
+// sees the same crossing again.
+varip int dupT = 0
+if alRT and barstate.isconfirmed and time > dupT
+    dupT := time
     array.set(alStat, 1, array.get(alStat, 1) + alDup)
 
 // RE-ARM. "Through at load" must not mean "silent for ever": a position loaded
@@ -1868,12 +1900,19 @@ if alDup > 0 and barstate.isconfirmed
 // NOW, and that is exactly the alert the user is waiting for. A realtime bar
 // that CLOSES back on the untouched side makes the level ordinary again.
 //
-// Done AFTER the crossings above were judged, so the recovering bar — whose own
-// range still reaches through the level — sends nothing itself. Only a close
-// counts, in both timings: a forming bar that pokes back inside and falls out
-// again has recovered nothing. The closing tick is the bar's last execution,
-// so what it writes is what the next bar starts from.
+// Only a close counts, in both timings: a forming bar that pokes back inside and
+// falls out again has recovered nothing. The recovering bar sends nothing itself.
+// This is not a bar's last execution: running TradingView alerts of this script were
+// measured executing every confirmed bar twice, a few milliseconds apart. The second
+// one found the flag already cleared, reported the bar that had just recovered, and
+// left the latch set, so the real crossing after it was not sent. Hence the bar's time
+// is kept, and the crossings above ask for a later one.
 if alRT and barstate.isconfirmed
+    armStop := preStop and not advPast(stopNow, close) ? time : armStop
+    armTgt  := preTgt and not favPast(tgtPx, close) ? time : armTgt
+    armR1   := preR1 and not favPast(r1, close) ? time : armR1
+    armR2   := preR2 and not favPast(r2, close) ? time : armR2
+    armR3   := preR3 and not favPast(r3, close) ? time : armR3
     preStop := preStop and advPast(stopNow, close)
     preTgt  := preTgt and favPast(tgtPx, close)
     preR1   := preR1 and favPast(r1, close)
@@ -2128,11 +2167,12 @@ rngTxt     = na(rngPos) ? "cannot compute · " + rngWhy : px(rngLo) + " – " + 
 // is a rounded quantity, and rounding can go UP past what was sized.
 qtyFmt(q)  => na(q) ? "n/a" : str.tostring(q, "#.########") + " " + syminfo.basecurrency
 qtyTxt     = qtyTooSmall ? "cannot be ordered" : qtyFmt(qty)
-stepTxt    = planActive ? "actual" : not stepKnown ? "STEP UNKNOWN · unrounded" : ""
+stepVal    = str.tostring(qtyStep, "#.########")
+stepTxt    = planActive ? "actual" : not stepKnown ? "STEP UNKNOWN · unrounded" : stepDoubt ? "UNCONFIRMED TradingView step " + stepVal + ", check exchange" : (stepDef ? "BTC default step " : "your step ") + stepVal
 // One sentence, said wherever a loss at the stop is quoted. It replaces the
 // words "max loss": a stop is an order, and an order can fill worse than its price.
 STOP_CAVEAT = "if filled at the stop · a gap or slippage loses more"
-tooSmallTxt = "BELOW MINIMUM ORDER · this risk sizes to " + qtyFmt(qtyIdeal) + ", the smallest order is " + qtyFmt(qtyStep) + " · cannot be placed"
+tooSmallTxt = "BELOW MINIMUM ORDER · this risk sizes to " + qtyFmt(qtyIdeal) + ", the " + (stepDef ? "default step is " : "smallest order is ") + qtyFmt(qtyStep) + (stepDoubt ? " (TradingView, unconfirmed)" : "") + " · cannot be placed" + (stepDef ? " · if your exchange takes less, type it in Quantity step" : "")
 tgtWrongTxt = "wrong side · must be " + (isLong ? "above" : "below") + " entry for a " + (isLong ? "long" : "short")
 // One alert state for both plan screens: on only while a plan alert can be sent.
 alSends     = alPlanning or alLive
@@ -2156,7 +2196,7 @@ tgtRTxt    = not tgtOK ? "" : "Gross " + rAbs(tgtGrossR) + " · Net " + rAbs(tgt
 // rounds away, the number when it does not, which is the honest version of both.
 tgtRShort  = not tgtOK ? "" : rAbs(tgtGrossR) + (na(tgtNetR) or tgtGrossR - tgtNetR < 0.10 ? "" : " · net " + rAbs(tgtNetR))
 costTxt    = na(costStop) ? "" : rAbs(costLoadR)
-instrTxt   = "Non-linear instrument — sizing assumes one quote unit per unit of price. Point value " + str.tostring(pointVal, "#.####") + "."
+instrTxt   = maybeInv ? "This USD contract may be coin-margined (inverse). The script cannot tell, so nothing is sized. Use a USDT or USDC contract chart." : "Non-linear instrument — sizing assumes one quote unit per unit of price. Point value " + str.tostring(pointVal, "#.####") + "."
 chartTxt   = "Non-standard chart type. Its prices are synthetic — " + (not planOn ? "a plan on it needs a typed entry and a typed stop." : blkChart ? "nothing is sized from " + (entryLive and atrStopOn ? "the market price or an ATR stop" : entryLive ? "the market price" : "an ATR stop") + ". Switch to a normal candle chart, or type both entry and stop." : "live P&L and distances are not shown, and no plan alert is sent.")
 setStopTxt = planActive ? "SET STOP · the initial stop you placed. The ATR stop is for planning only." : atrStopOn and not atrOK ? "ATR STOP CANNOT BE COMPUTED · chart ATR(14) is zero or not available. Type a stop price instead." : "SET STOP · enter your invalidation price in the settings"
 blockTxt   = blkInstr ? instrTxt : blkChart ? chartTxt : ""
@@ -2301,7 +2341,7 @@ if showTable and barstate.islast
                 // reject it: the warning above says so. A quantity that cannot be
                 // ordered is not a smaller plan.
                 if not qtyTooSmall
-                    addRow(dash, r, "SIZE", qtyTxt, (planActive ? "filled at " + px(entryPx) + " · " : "") + usd(notional) + (planActive or stepKnown ? "" : " · " + stepTxt), szBody)
+                    addRow(dash, r, "SIZE", qtyTxt, (planActive ? "filled at " + px(entryPx) + " · " : "") + usd(notional) + (planActive or not stepDoubt ? "" : " · " + stepTxt), szBody)
                     r += 1
                     // Never "max loss". It is what the stop costs IF it fills at
                     // its price, and the row says so.
@@ -2450,7 +2490,7 @@ if showTable and barstate.islast
             r += 1
             measRow(dash, r, "RISK PER UNIT", str.tostring(lossPerUnit, "#.##") + "  = stop " + str.tostring(stopDist, "#.##") + " + cost " + str.tostring(costEntryU + costStopU, "#.##"), planActive ? "" : "COSTS IN SIZING")
             r += 1
-            measRow(dash, r, "SIZE", qtyTooSmall ? "cannot be ordered  ·  sizes to " + qtyFmt(qtyIdeal) + ", minimum " + qtyFmt(qtyStep) : qtyTxt + "  (" + usd(notional) + ")" + (stepTxt == "" ? "" : "  ·  " + stepTxt), qtyTooSmall ? "BELOW MIN ORDER" : "")
+            measRow(dash, r, "SIZE", (qtyTooSmall ? "cannot be ordered  ·  sizes to " + qtyFmt(qtyIdeal) : qtyTxt + "  (" + usd(notional) + ")") + "  ·  " + stepTxt, qtyTooSmall ? "BELOW MIN ORDER" : "")
             r += 1
             // Two money figures, two labels: what the INITIAL stop risks, and
             // what the stop is worth where it sits now.
@@ -2506,7 +2546,7 @@ if showTable and barstate.islast
         r += 1
         measRow(dash, r, "Plan alerts", "fired " + str.tostring(array.get(alStat, 0)) + " · suppressed " + str.tostring(array.get(alStat, 1)) + " · enabled " + (alertsOn ? "yes" : "no"), "ALERT LOG")
         r += 1
-        measRow(dash, r, "Instrument", "pointvalue " + str.tostring(pointVal, "#.####") + " · mintick " + str.tostring(syminfo.mintick, "#.########") + " · mincontract " + str.tostring(minQty, "#.########") + " · step " + str.tostring(qtyStep, "#.########") + " · standard " + (stdChart ? "yes" : "no"), linearOK ? "LINEAR" : "NON-LINEAR")
+        measRow(dash, r, "Instrument", "pointvalue " + str.tostring(pointVal, "#.####") + " · mintick " + str.tostring(syminfo.mintick, "#.########") + " · TradingView mincontract " + (na(minQty) ? "none" : str.tostring(minQty, "#.########")) + " · step used " + (stepKnown ? stepVal : "none") + " · standard " + (stdChart ? "yes" : "no"), linearOK ? "LINEAR" : maybeInv ? "MAYBE INVERSE" : "NON-LINEAR")
         r += 1
 
     wideRow(dash, r, FOOTER, cZebra, szRef)

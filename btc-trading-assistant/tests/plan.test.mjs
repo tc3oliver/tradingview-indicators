@@ -13,7 +13,7 @@
 // definition of the quantity — a simulated exit, a rounding rule — never by
 // reading back an intermediate value of the script under test.
 
-import { run, runLive, ser, bser, check, note, section, readTable, RAW, rows } from './harness.mjs';
+import { run, runLive, rewrite, ser, bser, check, note, section, readTable, RAW, rows } from './harness.mjs';
 import { plan } from './main.test.mjs';
 
 // ------------------------------------------------------------------ bars ----
@@ -60,7 +60,7 @@ const build = (o) => {
   if (o.rawStop != null) x = num(x, 'Stop price', o.rawStop);
   if (o.rawTarget != null) x = num(x, 'Custom target price (0 = use Target R)', o.rawTarget);
   if (o.rawCurStop != null) x = num(x, 'Current stop price (0 = initial stop)', o.rawCurStop);
-  if (o.step != null) x = num(x, 'Quantity step (0 = from the exchange)', o.step);
+  if (o.step != null) x = num(x, 'Quantity step (0 = automatic)', o.step);
   if (o.posLev != null) { x = num(x, 'Position leverage (x, 0 = not shown)', o.posLev); x = num(x, '  Maintenance margin rate (%)', o.mmr ?? 0.4); }
   if (o.intrabar) x = x.replace('input.string(AL_CLOSE, "  Alert timing"', 'input.string(AL_TICK, "  Alert timing"');
   if (o.tick != null) x = line(x, 'mtick', String(o.tick));
@@ -77,7 +77,7 @@ const build = (o) => {
 // otherwise. The bar a script loads on is judged only on what trades after the
 // load, and offline a bar is one execution, so a crossing has to sit on a bar
 // that opened later to be seen at all.
-const go = (bars, o, opts = {}) => run(mk(bars, opts.t0), { source: build({ rtFrom: bars.length - 2, ...o }), alertMode: 'historical', ...opts });
+const go = (bars, o, opts = {}) => run(mk(bars, opts.t0), { source: build({ rtFrom: bars.length - 2, ...o }), ...(o.alerts && { alertMode: 'historical' }), ...(o.sym && { sym: o.sym }), ...opts });
 const last = (ctx, k) => ser(ctx, k).at(-1);
 const planMsgs = (ctx) => (ctx.alerts ?? []).map((a) => a.message).filter((m) => / · (PLANNING|ACTIVE) · /.test(m));
 const panel = (ctx) => readTable(ctx).join('\n');
@@ -92,9 +92,14 @@ const roundTo = (x, u) => Math.round(x / u) * u;
 // Net result of opening `q` at `e` and closing it at `p`, fees on both sides.
 const settle = (long, q, e, p, eBp, xBp) => (long ? q * (p - e) : q * (e - p)) - q * e * eBp / 1e4 - q * p * xBp / 1e4;
 
+// The step when none is typed, from the rule: a BTC derivative takes 0.001 or the
+// reported step if that is coarser; anything else takes what is reported, or none.
+const autoStep = ({ ticker = 'BTCUSDT.P', basecurrency = 'BTC', mincontract = 0.000001, expiration_date: exp } = {}, reported = mincontract) =>
+  (basecurrency === 'BTC' && (ticker.endsWith('.P') || exp) ? Math.max(reported || 0, 0.001) : reported || null);
+
 function truth(o, close) {
   const long = (o.dir ?? 'Long') === 'Long', active = o.stage === 'Active';
-  const eBp = o.entryBp ?? 5, xBp = o.exitBp ?? 5, tick = o.tick, step = o.step ?? o.minQty;
+  const eBp = o.entryBp ?? 5, xBp = o.exitBp ?? 5, tick = o.tick, step = o.step || autoStep(o.sym, o.minQty);
   const awayFromEntry = (p) => (tick ? (long ? floorTo(p, tick) : ceilTo(p, tick)) : p);
   const entry = active ? o.entry : (tick ? roundTo(o.entry, tick) : o.entry);   // a fill is never rounded
   const stop = awayFromEntry(o.stop);
@@ -178,7 +183,7 @@ export async function planScreenChecks() {
     const DATA = /^DATA ISSUE/, BTC = /^Chart is not BTC/, STD = /^Non-standard chart type/, THRU = /^PRICE IS AT OR THROUGH/, PRE = /^Price was already through/, LIQ = /^STOP IS AT OR BEYOND THE EST/, MIN = /^BELOW MINIMUM ORDER/, CAP = /^SIZE CAPPED/;
     const all = { nonBtc: true, target: Math.round(px * 1.2), alerts: true, alertR: true, posLev: 125 };
     const ACTIVE = { ...all, entry: Math.round(px * 1.05), stop: Math.round(px * 1.02), curStop: Math.round(px * 1.03), stage: 'Active' };
-    const PLANNING = { ...all, entry: Math.round(px * 1.05), stop: Math.round(px * 1.02), eq: 100, lev: 0.1, risk: 10 };
+    const PLANNING = { ...all, entry: Math.round(px * 1.05), stop: Math.round(px * 1.02), eq: 10000, lev: 0.1, risk: 10 };
     const MAX = { Decision: 12, 'Market detail': 35, 'Plan detail': 35, Diagnostics: 35 };
     let tallest = 0;
     for (const [stage, o, dataOK, want, decision] of [
@@ -531,7 +536,7 @@ export async function planChecks() {
     check(/BELOW MINIMUM ORDER/.test(panel(s)) && /cannot be placed/.test(panel(s)) && !/^(SIZE|LOSS AT STOP) \|/m.test(panel(s)),
       'O8 ...and the panel says it cannot be placed instead of printing a SIZE row');
     // Exchange step unknown: said, and the user's own step is honoured.
-    const unk = await go(bars, { entry: 60000, stop: 58000 });
+    const unk = await go(bars, { entry: 60000, stop: 58000, sym: { ticker: 'BTCUSDT', mincontract: NaN } });
     check(/STEP UNKNOWN/.test(panel(unk)), 'O8 with no step from the exchange the size is labelled STEP UNKNOWN');
     const own = await go(bars, { entry: 60000, stop: 58000, eq: 25000, risk: 2, step: 0.01 });
     const tOwn = truth({ entry: 60000, stop: 58000, eq: 25000, risk: 2, step: 0.01 }, 60000);
@@ -849,23 +854,24 @@ export async function planAlertChecks() {
 // ==================================================== load, ticks, rollback ==
 // Several updates of one bar, with rollback — see runLive. `load` is the forming
 // bar as it was when the script loaded; its wicks are from before that.
+// How the runtime may show the forming bar at the load: run as history first
+// (what TradingView documents), or not seen until its first realtime update.
+const HOWS = ['seen as history', 'first seen live'];
+const live = async (hist, load, ticks, o, how = HOWS[0], onTick) => {
+  const slot = Math.floor(Date.now() / H4) * H4;
+  const row = (b, k) => mk([b], slot + k * H4)[0];
+  const past = mk(hist, slot - hist.length * H4);
+  const first = how === HOWS[0] ? [] : [{ row: row(load, 0) }];
+  const c = await runLive(how === HOWS[0] ? [...past, row(load, 0)] : past,
+    [...first, ...ticks.map(({ b, k = 0, ...t }) => ({ row: row(b, k), ...t }))], { source: build({ alerts: true, ...o }), closes: o.closes, onTick: onTick && ((c, i) => onTick(c, i - first.length)) });
+  const sent = c.sent.slice(first.length).map((m) => m.filter((x) => / · (PLANNING|ACTIVE) · /.test(x)));
+  return { c, sent, n: sent.map((m) => m.length).join(','), early: c.sent.slice(0, first.length).flat().length };
+};
+const H = flat(60000, WARM, 50);
+const long = { entry: 60000, stop: 59000, stage: 'Active' }, short = { dir: 'Short', entry: 60000, stop: 61000, stage: 'Active' };
+
 export async function planLoadChecks() {
   section('PLAN ALERTS — the bar the script loaded on, tick by tick');
-  // How the runtime may show the forming bar at the load: run as history first
-  // (what TradingView documents), or not seen until its first realtime update.
-  const HOWS = ['seen as history', 'first seen live'];
-  const live = async (hist, load, ticks, o, how = HOWS[0], onTick) => {
-    const slot = Math.floor(Date.now() / H4) * H4;
-    const row = (b, k) => mk([b], slot + k * H4)[0];
-    const past = mk(hist, slot - hist.length * H4);
-    const first = how === HOWS[0] ? [] : [{ row: row(load, 0) }];
-    const c = await runLive(how === HOWS[0] ? [...past, row(load, 0)] : past,
-      [...first, ...ticks.map(({ b, k = 0, ...t }) => ({ row: row(b, k), ...t }))], { source: build({ alerts: true, ...o }), onTick: onTick && ((c, i) => onTick(c, i - first.length)) });
-    const sent = c.sent.slice(first.length).map((m) => m.filter((x) => / · (PLANNING|ACTIVE) · /.test(x)));
-    return { c, sent, n: sent.map((m) => m.length).join(','), early: c.sent.slice(0, first.length).flat().length };
-  };
-  const H = flat(60000, WARM, 50);
-  const long = { entry: 60000, stop: 59000, stage: 'Active' }, short = { dir: 'Short', entry: 60000, stop: 61000, stage: 'Active' };
   // [name, settings, load bar with the old wick, a price through the level, a later bar that gaps over it, message]
   const up = [60000, 61200, 59950, 60300], dn = [60000, 60050, 58800, 59700];
   const CASES = [
@@ -972,5 +978,191 @@ export async function planLoadChecks() {
     check(r.n === '1,0,0,0,0,0' && count.join() === '1/0,1/0,1/1,1/1,1/1,1/2', `intrabar: the message sent on the first update stays counted after the rollback, and a repeat is counted once per bar (sent/repeats ${count.join()})`);
   }
   note('Rollback is modelled from its documentation, not recorded from TradingView. See TRADINGVIEW-VALIDATION.md.');
+  await settleV8();
+}
+
+// What TradingView reports for each symbol, read on live charts: type, currency, base,
+// point value, mincontract, expiry — and what the plan must do with it. `null` is
+// blocked: a USD-quoted derivative may be coin-margined, and nothing reported tells.
+const EXP = Date.UTC(2027, 2, 26), DEFAULT = ['BTC default step', 0.001], TV_STEP = (x) => ['UNCONFIRMED TradingView step', x];
+const INSTRUMENTS = [
+  ['BINANCE:BTCUSD.P', 'crypto', 'USD', 'BTC', 1, 0.000001, NaN, null],
+  ['BYBIT:BTCUSD.P', 'crypto', 'USD', 'BTC', 1, 0.001, NaN, null],
+  ['OKX:BTCUSD.P', 'crypto', 'USD', 'BTC', 1, 0.000001, NaN, null],
+  ['BITMEX:BTCUSD.P', 'crypto', 'USD', 'BTC', 1, 0.000001, NaN, null],
+  ['BINANCE:BTCUSDH2027', 'crypto', 'USD', 'BTC', 1, 0.000001, EXP, null],
+  ['BYBIT:BTCUSDH2027', 'crypto', 'USD', 'BTC', 1, 0.001, EXP, null],
+  ['COINBASE:BTCUSD.P', 'crypto', 'USD', 'BTC', 1, 0.000001, NaN, null],
+  ['CME:BTC1!', 'futures', 'USD', 'BTC', 5, 0.000001, NaN, null],
+  ['BINANCE:BTCUSDT.P', 'crypto', 'USDT', 'BTC', 1, 0.000001, NaN, DEFAULT],
+  ['BYBIT:BTCUSDT.P', 'crypto', 'USDT', 'BTC', 1, 0.001, NaN, DEFAULT],
+  ['OKX:BTCUSDT.P', 'crypto', 'USDT', 'BTC', 1, 0.000001, NaN, DEFAULT],
+  ['BINANCE:BTCUSDC.P', 'crypto', 'USDC', 'BTC', 1, 0.000001, NaN, DEFAULT],
+  ['BINANCE:ETHUSDT.P', 'crypto', 'USDT', 'ETH', 1, 0.0001, NaN, TV_STEP(0.0001)],
+  ['COINBASE:BTCUSD', 'crypto', 'USD', 'BTC', 1, 0.000001, NaN, TV_STEP(0.000001)],
+  ['BITSTAMP:BTCUSD', 'crypto', 'USD', 'BTC', 1, 0.000001, NaN, TV_STEP(0.000001)],
+  ['BINANCE:BTCUSDT', 'crypto', 'USDT', 'BTC', 1, 0.00001, NaN, TV_STEP(0.00001)],
+  ['BINANCE:ETHBTC', 'crypto', 'BTC', 'ETH', 1, 0.0001, NaN, TV_STEP(0.0001)],
+  // Not read on a chart: the rule for a dated contract settled in USDT.
+  ['a dated BTCUSDT contract', 'crypto', 'USDT', 'BTC', 1, 0.000001, EXP, DEFAULT, 'BTCUSDTH2027'],
+];
+
+// In processes of their own: planChecks and planLoadChecks are long already.
+export async function planInstrumentChecks() {
+  section('PLAN — which instruments are sized, by what TradingView reports for them');
+  const bars = [...flat(48000, WARM, 100), [48000, 48500, 47950, 48450]], plan_ = { entry: 48400, stop: 47600, posLev: 10, alerts: true };
+  let market = null;
+  for (const [name, type, currency, basecurrency, pointvalue, mincontract, expiration_date, want, t = name.split(':').at(-1)] of INSTRUMENTS) {
+    const sym = { ticker: t, type, currency, basecurrency, pointvalue, mincontract, expiration_date }, o = { ...plan_, sym };
+    const c = await go(bars, o), d = panel(await go(bars, { ...o, mode: 'Plan detail', alerts: false })), p = panel(c), sent = planMsgs(c).length;
+    // The market readings come from the reference symbol, whatever the chart is.
+    const now = JSON.stringify(['t_refClose', 't_atr14', 't_px24', 't_oiChg24', 't_statPack', 't_dirPack'].map((k) => ser(c, k)));
+    market ??= now;
+    if (!want) {
+      const why = pointvalue === 1 ? /^This USD contract may be coin-margined \(inverse\)\. .*cannot tell.*USDT or USDC contract/m : /^Non-linear instrument .* Point value 5/m;
+      check(['t_qty', 't_actRisk', 't_pnlNet', 'k_stopPnl', 'k_liqPx', 'k_margin', 't_notional'].every((k) => !Number.isFinite(last(c, k))) && sent === 0 && why.test(p) && !/^(SIZE|LOSS AT STOP|MARGIN)/m.test(p) && /^PLAN \| .* \| BLOCKED$/m.test(d) && p.split('\n').every((l) => l.length <= 230) && now === market,
+        `${name}: blocked — no size, loss or liquidation price, no plan alert, the reason in the warning, market readings unchanged (${p.split('\n').find((l) => why.test(l)) ?? `not blocked, ${last(c, 't_qty')}`})`);
+    } else {
+      const [src, step] = want, tr = truth({ ...o, step: 0 }, 48450), row = d.split('\n').find((l) => l.startsWith('SIZE |')) ?? '';
+      check(near(last(c, 't_qty'), tr.qty) && near(tr.qty / step, Math.round(tr.qty / step), 1e-6) && Number(row.match(new RegExp(`${src} ([\\d.]+)`))?.[1]) === step && sent === 1 && !/coin-margined|Non-linear/.test(p) && now === market,
+        `${name}: sized ${tr.qty.toFixed(6)}, a multiple of ${step}, the entry alert is sent, market readings unchanged (${row})`);
+    }
+  }
+  const text = panel(await go(bars, { ...plan_, sym: { ticker: 'BTCUSD.P', currency: 'USD', mincontract: 0.000001 }, mode: 'Diagnostics' }));
+  check(/^Instrument \| .* \| MAYBE INVERSE$/m.test(text), 'Diagnostics calls it MAYBE INVERSE, not non-linear: what it is cannot be read');
+  const longest = readTable(await go(bars, { entry: 0, atr: true, nonStd: true })).find((l) => /^Non-standard chart type/.test(l)).length, mine = text.split('\n').find((l) => /^This USD contract/.test(l))?.length;
+  check(mine <= longest, `the warning, ${mine} characters, is no longer than the longest one, ${longest}`);
+  await settleV8();
+}
+
+export async function planStepChecks() {
+  section('PLAN — the order step: which one is used, and where it comes from');
+  // THE STEP WHEN NONE IS TYPED, by symbol. The first three are what TradingView
+  // reports on live charts; Binance's perpetual takes 0.001, not the 0.000001 reported.
+  {
+    const P = { ticker: 'BTCUSDT.P', basecurrency: 'BTC' }, SPOT = { ticker: 'BTCUSDT', basecurrency: 'BTC' };
+    const YOUR = /your step/, DEF = /BTC default step 0\.0010*$/, TV = /UNCONFIRMED TradingView step [\d.]+, check exchange/, NONE = /STEP UNKNOWN · unrounded/;
+    for (const [why, sym, step, unit, src] of [
+      ['Binance perpetual, reported 0.000001', { ...P, mincontract: 0.000001 }, 0, 0.001, DEF],
+      ['Bybit perpetual, reported 0.001', { ...P, mincontract: 0.001 }, 0, 0.001, DEF],
+      ['Binance spot, reported 0.00001', { ...SPOT, mincontract: 0.00001 }, 0, 0.00001, TV],
+      ['BTC perpetual, coarser 0.01 reported', { ...P, mincontract: 0.01 }, 0, 0.01, TV],
+      ['BTC perpetual, nothing reported', { ...P, mincontract: NaN }, 0, 0.001, DEF],
+      ['BTC perpetual, 0 reported', { ...P, mincontract: 0 }, 0, 0.001, DEF],
+      ['BTC spot, nothing reported', { ...SPOT, mincontract: NaN }, 0, null, NONE],
+      ['BTC perpetual, finer step typed', { ...P, mincontract: 0.000001 }, 0.0001, 0.0001, YOUR],
+      ['BTC perpetual, coarser step typed', { ...P, mincontract: 0.000001 }, 0.05, 0.05, YOUR],
+      ['ETH perpetual, reported 0.01', { ticker: 'ETHUSDT.P', basecurrency: 'ETH', mincontract: 0.01 }, 0, 0.01, TV],
+      ['ETHBTC perpetual, reported 0.00001', { ticker: 'ETHBTC.P', basecurrency: 'ETH', mincontract: 0.00001 }, 0, 0.00001, TV],
+      ['ETH perpetual, nothing reported', { ticker: 'ETHUSDT.P', basecurrency: 'ETH', mincontract: NaN }, 0, null, NONE],
+    ]) for (const [plan_, o] of [
+      ['long', { entry: 48400, stop: 47600 }], ['short', { dir: 'Short', entry: 48400, stop: 49300 }],
+      ['long, ATR stop', { entry: 48400, atr: true, stop: 47500 }], ['short, size capped', { dir: 'Short', entry: 48400, stop: 48500, lev: 1 }],
+    ]) {
+      // Flat bars of half-range 300: ATR is 600, so the 1.5 ATR stop is 900 away.
+      const c = { ...o, sym, step, eq: 10000, risk: 1 }, t = truth(c, 48400), bars = flat(48400, WARM, 300);
+      const d = await go(bars, { ...c, mode: 'Plan detail' }), det = panel(d), q = last(d, 't_qty');
+      const row = (p) => p.split('\n').find((l) => l.startsWith('SIZE |')) ?? '';
+      check(near(q, t.qty) && (!unit || Math.abs(q / unit - Math.round(q / unit)) < 1e-6) && last(d, 't_actRisk') <= 100 + 1e-9 && bser(d, 'capped').at(-1) === (o.lev ? 1 : 0)
+        && src.test(row(det)),
+        `step · ${why} · ${plan_}: ${t.qty.toFixed(6)}, ${unit ? `a multiple of ${unit}` : 'unrounded'}, risk within the budget, source shown (got ${q}; ${row(det)})`);
+      if (plan_ !== 'long') continue;
+      const dec = row(panel(await go(bars, c)));
+      check(src === TV || src === NONE ? src.test(dec) : dec !== '' && !/step/i.test(dec), `step · ${why}, Decision: the step is mentioned only when it is unconfirmed or unknown (${dec})`);
+    }
+    // The case found on a live chart: this risk is far below one step.
+    const tiny = { entry: 48400, stop: 47600, eq: 10, risk: 0.05 }, bars = flat(48400, WARM, 300);
+    for (const mode of ['Decision', 'Plan detail']) {
+      const c = await go(bars, { ...tiny, mode }), p = panel(c);
+      check(/^BELOW MINIMUM ORDER · .*the default step is 0\.0010* BTC · cannot be placed · if your exchange takes less, type it in Quantity step$/m.test(p) && !Number.isFinite(last(c, 't_qty')) && (mode === 'Plan detail' || !/^(SIZE|LOSS AT STOP) \|/m.test(p)),
+        `step · equity 10, risk 0.05%, ${mode}: BELOW MINIMUM ORDER, no size and no loss, and 0.001 is called the default (${p.split('\n').find((l) => /^BELOW/.test(l)) ?? 'no warning'})`);
+    }
+    const typed = panel(await go(bars, { ...tiny, step: 0.0001 })), eth = panel(await go(bars, { ...tiny, sym: { ticker: 'ETHUSDT.P', basecurrency: 'ETH', mincontract: 0.01 } }));
+    check(/the smallest order is 0\.00010* BTC · cannot be placed$/m.test(typed) && /the smallest order is 0\.010* ETH \(TradingView, unconfirmed\) · cannot be placed$/m.test(eth), 'step · below a typed step, and below an unconfirmed one: each named for what it is');
+    // 0.0005 BTC is a normal spot order and must not be blocked.
+    const half = { entry: 48400, stop: 47600, rawStop: 47600, eq: 42.41, risk: 1, sym: { ...SPOT, mincontract: 0.00001 } };
+    const s = await go(bars, half);
+    check(near(last(s, 't_qty'), 0.0005) && !/BELOW MINIMUM/.test(panel(s)), `step · Binance spot: 0.0005 BTC is sized, not blocked (${last(s, 't_qty')})`);
+    // An open position holds what it holds.
+    const act = await go(bars, { entry: 48400, stop: 47600, stage: 'Active', fillQty: 0.0001234 });
+    check(last(act, 't_qty') === 0.0001234 && !/BELOW MINIMUM|step/i.test(panel(act)), 'step · an open position keeps its typed quantity, finer than any step');
+    // The alert says the size the panel says.
+    const al = await go([...flat(48000, WARM, 100), [48000, 48500, 47950, 48450]], { entry: 48400, stop: 47600, alerts: true }), size = panel(al).match(/^SIZE \| ([\d.]+ BTC)/m)?.[1];
+    check(planMsgs(al).length === 1 && /^0\.1170* BTC$/.test(size ?? '') && planMsgs(al)[0].includes(`qty ${size} |`), `step · the alert carries the panel's size (${size}; ${planMsgs(al)[0]})`);
+    const dg = panel(await go(bars, { entry: 48400, stop: 47600, mode: 'Diagnostics' })), dn = panel(await go(bars, { entry: 48400, stop: 47600, mode: 'Diagnostics', sym: { ...P, mincontract: NaN } }));
+    check(/TradingView mincontract 0\.0000010* · step used 0\.0010* /.test(dg) && /TradingView mincontract none · step used 0\.0010* /.test(dn), 'step · Diagnostics shows the reported value and the used one apart');
+    // WIDTH. The longest warning is known to fit the pane on a live chart (see
+    // planScreenChecks), so neither the new warning nor a whole row with a new text in
+    // it may be longer. On Decision it fits its column as it was.
+    const fits = readTable(await go(bars, { entry: 0, atr: true, nonStd: true })).find((l) => /^Non-standard chart type/.test(l)).length;
+    const low = panel(await go(bars, tiny)).split('\n').find((l) => /^BELOW/.test(l)).length;
+    check(low <= fits, `step · the longest BELOW MINIMUM ORDER warning, ${low} characters, is no longer than the longest warning, ${fits}`);
+    const wide = { entry: 48400, stop: 47600, eq: 850000, risk: 1, posLev: 5, alerts: true, sym: { ...P, ticker: 'ETHUSDT.P', basecurrency: 'ETH', mincontract: 0.000001 } };
+    for (const mode of ['Decision', 'Plan detail', 'Diagnostics']) {
+      const cells = readTable(await go(bars, { ...wide, mode })).map((l) => l.split(' | ')), k = mode === 'Decision' ? 2 : 1, name = mode === 'Diagnostics' ? 'Instrument' : 'SIZE';
+      const mine = cells.find((x) => x[0] === name)[k], other = cells.filter((x) => x[0] !== name && x.length > k).map((x) => x[k]).reduce((a, b) => (b.length > a.length ? b : a), '');
+      const widest = (j) => Math.max(...cells.filter((x) => x.length > 1).map((x) => (x[j] ?? '').length)), [size, most] = mode === 'Decision' ? [mine.length, other.length] : [widest(0) + mine.length + widest(2), fits];
+      check(size <= most, `step · ${mode}: the ${name} ${mode === 'Decision' ? 'text' : 'row with every column at its widest'}, ${size} characters, fits in ${most} ("${mine}")`);
+    }
+  }
+  await settleV8();
+}
+
+export async function planRerunChecks() {
+  section('ALERTS — a closing update that runs more than once');
+  // The harness runs every alert test with one and with two closing executions (see
+  // onceAndTwice). Here the number is written out, up to three. The close that makes a level ordinary again
+  // is on a bar whose own range still reaches through it, so running that bar again
+  // must not read as a crossing. The next bar's crossing is sent once.
+  for (const intrabar of [false, true]) for (const L of [true, false]) for (const [what, o, load, back, gap, re, gapRe] of [
+    ['stop', {}, [60000, 60050, 58700, 58800], [58800, 60250, 58700, 60200], [58800, 58900, 58700, 58850], /Stop crossed/, /Stop crossed at [\d.,]+ \(gapped through/],
+    ['target, 1R, 2R and 3R', { target: 61500, alertR: true }, [60000, 63200, 59950, 63100], [63100, 63200, 59950, 60200], [63200, 63300, 63100, 63150], /Target crossed.*1R crossed.*2R crossed.*3R crossed/, /Target crossed at [\d.,]+ \(gapped through/],
+  ]) {
+    const m = (b) => (L ? b : [120000 - b[0], 120000 - b[2], 120000 - b[1], 120000 - b[3]]);
+    const S = { ...(L ? long : short), ...o, ...(o.target && !L ? { target: 58500 } : {}), intrabar, closes: 1 };
+    const thru = [60200, Math.max(60250, load[1]), load[2], load[3]], calm = [60200, 60250, 60150, 60200], tag = `${intrabar ? 'intrabar' : 'bar close'} · ${L ? 'long' : 'short'} · ${what}`;
+    const close = { b: m(back), confirmed: true };
+    for (const times of [1, 2, 3]) {
+      const re0 = Array(times).fill(close), z = re0.map(() => 0);
+      const a = await live(H, m(load), [{ b: m(load) }, ...re0, { b: m(calm), k: 1, isnew: true }, { b: m(thru), k: 1 }, { b: m(thru), k: 1, confirmed: true }, { b: m(thru), k: 2, isnew: true }, { b: m(thru), k: 2, confirmed: true }], S);
+      check(a.n === [0, ...z, 0, ...(intrabar ? [1, 0] : [0, 1]), 0, 0].join() && re.test(a.sent.flat()[0]), `${tag}, closing update run ${times}x: the bar that re-arms sends nothing, the next crossing is sent once (${a.n})`);
+      const g = await live(H, m(load), [{ b: m(load) }, ...re0, { b: m(gap), k: 1, isnew: true }, { b: m(gap), k: 1, confirmed: true }], S);
+      check(g.n === [0, ...z, ...(intrabar ? [1, 0] : [0, 1])].join() && gapRe.test(g.sent.flat().at(-1)), `${tag}, closing update run ${times}x: the next bar opens beyond it — sent once, as a gap (${g.n})`);
+    }
+  }
+  for (const intrabar of [false, true]) {
+    const thru = [60000, 60050, 58900, 58950], twice = async (n) => {
+      const c = (k) => Array(n).fill({ b: thru, k, confirmed: true });
+      const r = await live(H, [60000, 60050, 59950, 60000], [{ b: thru }, ...c(0), { b: thru, k: 1, isnew: true }, ...c(1)], { ...long, intrabar, closes: 1 });
+      return `${last(r.c, 't_alFire')}/${last(r.c, 't_alSup')}`;
+    };
+    const [one, three] = [await twice(1), await twice(3)];
+    check(one === (intrabar ? '1/2' : '1/1') && three === one, `${intrabar ? 'intrabar' : 'bar close'}: running each closing update three times counts the same messages and repeats as once (${one}, ${three})`);
+  }
+
+  // TWO SEQUENCES SEEN ON A LIVE CHART, at made-up prices: the alert is created with
+  // price through the stop, a later bar closes back inside after opening through it,
+  // and the stop is crossed again. Only that last crossing is news.
+  for (const [name, o, load, ...bars] of [
+    ['short, back inside on the second bar', short, [61050, 61140, 61010, 61120], [61120, 61130, 60700, 60790], [60790, 60900, 60600, 60850], [60850, 61190, 60800, 60950]],
+    ['long, back inside on the third bar', long, [58860, 58900, 58700, 58760], [58740, 59020, 58500, 58990], [58990, 59510, 58920, 59400], [59400, 59450, 59100, 59200], [59200, 59250, 58900, 59100]],
+  ]) for (const times of [1, 2]) {
+    const back = bars.length - 3, r = await live(H, load, [{ b: load }, { b: load, confirmed: true },
+      ...bars.flatMap((b, i) => [{ b, k: i + 1, isnew: true }, ...Array(times).fill({ b, k: i + 1, confirmed: true })])], { ...o, intrabar: true, closes: 1 });
+    const per = bars.map((_, i) => r.sent.slice(2 + i * (times + 1), 2 + (i + 1) * (times + 1)).flat().length);
+    check(per.join() === bars.map((_, i) => (i === bars.length - 1 ? 1 : 0)).join() && r.sent.slice(0, 2).flat().length === 0 && /Stop crossed/.test(r.sent.flat()[0]) && !/gapped/.test(r.sent.flat()[0]),
+      `${name}, closing update run ${times}x: nothing on bar ${back + 1} that re-arms it, one message when the stop is crossed again (messages per bar ${per.join()})`);
+  }
+
+  // MARKET ALERTS. One closing update makes one call to alert(), so running it again
+  // must not make another. An event is put in by hand, and the call's own frequency
+  // limit is lifted: the offline runtime would hide a second call behind it.
+  {
+    const probe = (x) => rewrite(rewrite(x, /^    \/\/ --- data health ---$/m, '    fire("PROBE")', 'market event'), /barAll, " \+ "\), alert\.freq_once_per_bar_close/, 'barAll, " + "), alert.freq_all', 'market alert frequency');
+    const b = [60000, 60050, 59950, 60000], slot = Math.floor(Date.now() / H4) * H4, at = (k) => mk([b], slot + k * H4)[0];
+    const c = await runLive([...mk(H, slot - H.length * H4), at(0)], [{ row: at(0) }, ...Array(3).fill({ row: at(0), confirmed: true }), { row: at(1), isnew: true }, ...Array(2).fill({ row: at(1), confirmed: true })], { source: probe(build({})), closes: 1 });
+    const n = c.sent.map((m) => m.filter((x) => /PROBE/.test(x)).length).join();
+    check(n === '0,1,0,0,0,1,0', `market alert: one call per closed bar, however often its closing update runs (${n})`);
+  }
   await settleV8();
 }

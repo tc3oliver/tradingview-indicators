@@ -107,8 +107,10 @@ NO VALIDATED ENTRY SIGNAL · you choose direction and stop
 
 - **1R** is the distance from entry to stop, in price. Costs do not change R, so
   a stopped trade loses slightly more than 1R.
-- **Size** is rounded down to the exchange's order step. The loss, value and cost
-  are computed from the rounded size.
+- **Size** is rounded down to the order step: 0.001 BTC on a BTC perpetual or dated
+  contract, and on other symbols the step TradingView reports, marked `UNCONFIRMED`.
+  The loss, value and cost are computed from the rounded size. Plan detail shows the
+  step and where it comes from.
 - **Size capped** means `Max exposure` allowed less than your risk asked for. The
   loss shown is the one you would really take.
 
@@ -121,7 +123,7 @@ NO VALIDATED ENTRY SIGNAL · you choose direction and stop
 | `Custom target price`, `Target (R)` | Choose where you plan to take profit, as a price or in R |
 | `Fixed cash risk` | Risk the same amount of money on every trade |
 | `Max exposure` | Limit the position's value to a multiple of your equity |
-| `Quantity step` | Type your exchange's order step if the panel says `STEP UNKNOWN` |
+| `Quantity step` | Type your exchange's order step if it is not 0.001 BTC, or if the panel says `UNCONFIRMED` or `STEP UNKNOWN` |
 | `Position leverage`, `Maintenance margin rate` | Show the margin and an estimated liquidation price. They never change the size |
 | `Entry cost`, `Exit cost` | Your commission plus expected slippage, per side, in basis points (1 bp = 0.01%) |
 
@@ -159,9 +161,10 @@ the mark price. Check your exchange's own figure.
 |---|---|
 | `SET STOP` | Type the stop price |
 | Stop on the wrong side of entry | Correct the stop or the direction |
-| `BELOW MINIMUM ORDER` | The size is smaller than the exchange accepts. Do not round it up: that risks more than you chose |
+| `BELOW MINIMUM ORDER` | The size is below one order step. Do not round it up: that risks more than you chose. If the panel calls the step a default and your exchange takes smaller orders, type its step in `Quantity step` |
 | Non-standard chart type | Heikin Ashi, Renko and similar charts have synthetic prices. Use normal candles, or type both the entry and the stop |
-| Non-linear instrument | Use BTC spot or a linear (USDT-margined) perpetual. Coin-margined contracts are not supported |
+| This USD contract may be coin-margined | Every perpetual or dated crypto contract quoted in USD is refused, because TradingView does not report which ones are coin-margined. A few linear ones are refused with them. Use a USDT or USDC contract chart. USD spot, such as `COINBASE:BTCUSD`, is sized |
+| Non-linear instrument | One point is not worth one unit of money, as on CME futures. Use BTC spot or a USDT or USDC perpetual |
 
 ---
 
@@ -222,7 +225,8 @@ wrong too, the indicator is on the wrong price scale: right-click its name →
 - **`Alert timing`:** `Bar close` checks once per bar and includes wicks.
   `Intrabar` checks on every price update, so one bar can send more than one message.
 - **Already past the stop when the script loads:** the panel says so and nothing
-  is sent. The alert is ready again after a bar closes back on the other side.
+  is sent. After a bar closes back on the other side the alert is ready again, from
+  the next bar on.
 - **Market alerts** arrive when the first chart bar of the new 4H period closes. On
   a 4H chart that is four hours after the bar they describe.
 
@@ -235,6 +239,10 @@ An alert is a notification. The stop order on your exchange protects the positio
 - **No signal.** [Eight studies](./research/EVIDENCE.md) looked for a
   tradable direction rule, and none survived trading costs.
 - **Every loss is an estimate.** A gap or slippage can lose more than the panel shows.
+- **The order step is not read from your exchange.** TradingView can report a step
+  finer than the exchange accepts. Compare the size with your order ticket.
+- **A minimum order value is not checked.** An exchange can refuse a small order by
+  its value as well: 50 USDT on Binance's BTCUSDT perpetual at the time of writing.
 - **Market data is only as good as the feeds.** A stale feed has its readings
   withdrawn. A USD-valued open-interest feed is rejected, because it moves with price.
 - **Lines can cross the panel.** TradingView can draw its current-price line and the
