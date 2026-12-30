@@ -519,12 +519,49 @@ its own.
 ## Tests
 
 ```bash
-npm install
+npm ci --ignore-scripts
 npm test
 ```
 
-Runs the Pine suite (PineTS on Node, against locally recorded Binance data) and
-the collector suite. Includes the bar-by-bar differential against both indicators
+Runs the Pine suite (PineTS on Node) and the collector suite. Nothing is
+downloaded: after the install, both run offline. The same two commands run in
+GitHub Actions on every pull request and every push to `main`.
+
+**The dataset is synthetic.** `tests/fixtures/btc-4h.synthetic.json` is 3,000
+4H bars of perpetual and spot candles, volume, open interest and funding,
+produced by a seeded generator (`tests/fixtures/synthetic.mjs`) that walks a
+fixed schedule of rising, falling and ranging markets, quiet and volatile, with
+gaps. It is not taken from, resampled from or fitted to any market, and its
+dates are labels. The suite verifies the file against
+`tests/fixtures/btc-4h.synthetic.sha256` before reading it and stops if they
+disagree; it also regenerates the data and compares.
+
+```bash
+npm run fixture                                         # rewrite the dataset and its checksum
+(cd tests/fixtures && shasum -a 256 -c btc-4h.synthetic.sha256)
+```
+
+**Real data is optional, and stays on your machine.** To run the Pine suite
+against recent Binance history:
+
+```bash
+npm run fetch        # writes tests/data/ (gitignored); needs network access to Binance
+npm run test:real    # the Pine suite on tests/data/btc-4h.json, no checksum
+```
+
+Do not commit, attach or upload what `npm run fetch` writes. Binance's
+[public-data terms](https://github.com/binance/binance-public-data/blob/master/TERMS_AND_CONDITIONS.md) do not allow redistributing it, which is why the
+default dataset is generated instead.
+
+Each section of the Pine suite runs in its own process, because the offline
+runtime does not release the memory of a finished run. One section on its own:
+`node tests/run.mjs plannerChecks` (the names are listed in `tests/run.mjs`).
+
+A check that reproduces a known product defect is reported as `KNOWN ISSUE`
+and does not fail the run; it fails the day the defect stops reproducing, so
+the fix has to turn it into an ordinary check.
+
+The Pine suite includes the bar-by-bar differential against both indicators
 this product replaces, kept under `tests/baseline/` so it stays runnable.
 
 The suite's observation hooks live in `tests/build-instrumented.mjs` and are

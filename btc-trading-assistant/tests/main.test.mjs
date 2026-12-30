@@ -7,7 +7,7 @@
 // or misdeclared feed produces silence rather than a plausible number.
 
 import {
-  rows, run, ser, eq, check, note, section, fin, CHART, ALT,
+  rows, run, ser, eq, check, known, note, section, fin, CHART, ALT, ENTRY, STOP, DIST, TARGET,
   BASE, PROD, RAW, HASH, rewrite, enable, extMaster, wire, asMode, setConst,
   symOverride, chartStandard, readTable, bser, decode, branchTypeLint, buildSeries,
 } from './harness.mjs';
@@ -502,7 +502,7 @@ export async function panelChecks() {
 
   // §16: DYNAMIC HIERARCHY. With a plan on, the plan leads and the market
   // compresses to one line.
-  const planned = plan({ entry: 60000, stop: 58000 });
+  const planned = plan({ entry: ENTRY, stop: STOP });
   const withPlan = readTable(await run(rows, { source: planned }));
   const wp = withPlan.join('\n');
   check(/\bLONG\b/.test(wp), 'a direction appears only once the user has entered one');
@@ -631,20 +631,20 @@ export async function instrumentChecks() {
 
   // ...but a MANUAL entry on the same chart is a real price the user typed, so
   // it is allowed, and market context is unaffected either way.
-  const haManual = await run(rows.slice(-200), { source: chartStandard(plan({ entry: 60000, stop: 58000 }), 'false') });
+  const haManual = await run(rows.slice(-200), { source: chartStandard(plan({ entry: ENTRY, stop: STOP }), 'false') });
   check(fin(ser(haManual, 't_qty')).length > 0, 'a manual entry on a non-standard chart is allowed — the price is real');
   check(fin(ser(haManual, 't_refClose')).length > 0, 'market context is unaffected: it comes from the reference symbol, not the chart');
 
   // Inverse / coin-margined futures are convex in price and this arithmetic is
   // linear. Refuse rather than produce a plausible wrong quantity.
-  const inv = await run(rows.slice(-200), { source: symOverride(plan({ entry: 60000, stop: 58000 }), 'pointVal', '100.0') });
+  const inv = await run(rows.slice(-200), { source: symOverride(plan({ entry: ENTRY, stop: STOP }), 'pointVal', '100.0') });
   check(bser(inv, 'linearOK').every((v) => v === 0), 'a non-linear instrument is detected from its point value');
   check(fin(ser(inv, 't_qty')).length === 0, '...and the plan refuses rather than size it');
   check(/Non-linear instrument/.test(readTable(inv).join('\n')), '...and says so in plain words');
 
   // A runtime that reports no point value must NOT be read as a rejection: a
   // false refusal on a correct chart is worse than the warning it replaces.
-  const unknown = await run(rows.slice(-200), { source: symOverride(plan({ entry: 60000, stop: 58000 }), 'pointVal', 'float(na)') });
+  const unknown = await run(rows.slice(-200), { source: symOverride(plan({ entry: ENTRY, stop: STOP }), 'pointVal', 'float(na)') });
   check(fin(ser(unknown, 't_qty')).length > 0, 'an instrument that reports no point value is allowed through, not rejected');
 
   // ACTIVE needs the price you actually filled at. In v1.1 that was a BLOCK on
@@ -652,17 +652,17 @@ export async function instrumentChecks() {
   // price); the control that produced it is gone, and opening the position now
   // switches the entry to the fill field. What remains is the incomplete state:
   // position opened, fill not yet entered.
-  const noFill = await run(rows.slice(-200), { source: plan({ stop: 58000, posOpen: true }) });
+  const noFill = await run(rows.slice(-200), { source: plan({ stop: STOP, posOpen: true }) });
   check(bser(noFill, 'needFill').every((v) => v === 1), 'a position opened with no fill price is an incomplete plan');
   check(bser(noFill, 'planOK').every((v) => v !== 1), '...and nothing downstream is computed from a fill that does not exist');
   check(fin(ser(noFill, 't_liveR')).length === 0, '...so no fake live R is printed');
   check(/SET ACTUAL FILL PRICE/.test(readTable(noFill).join('\n')), '...and the panel names the one thing to do');
-  const pinnedActive = await run(rows.slice(-200), { source: plan({ entry: 60000, stop: 58000, stage: 'Active' }) });
+  const pinnedActive = await run(rows.slice(-200), { source: plan({ entry: ENTRY, stop: STOP, stage: 'Active' }) });
   check(fin(ser(pinnedActive, 't_qty')).length > 0, 'ACTIVE with an actual fill price works');
 
   // §24: a size below the exchange minimum is not a small position, it is not a
   // position.
-  const tiny = await run(rows.slice(-200), { source: symOverride(plan({ entry: 60000, stop: 58000, eq: 10, risk: 0.05 }), 'minQty', '0.001') });
+  const tiny = await run(rows.slice(-200), { source: symOverride(plan({ entry: ENTRY, stop: STOP, eq: 10, risk: 0.05 }), 'minQty', '0.001') });
   check(bser(tiny, 'qtyTooSmall').some((v) => v === 1), 'a size below the instrument minimum is flagged');
   check(/below this instrument's minimum order/.test(readTable(tiny).join('\n')), '...and named on the panel');
 
@@ -723,17 +723,17 @@ export async function plannerChecks() {
   // live entry, percent and fixed-cash risk, costs on and off, cap binding and
   // not, manual and R-multiple target.
   const CASES = [
-    { why: 'long · manual stop · costs on',            entry: 60000, stop: 58000, eq: 25000, risk: 2 },
-    { why: 'short · manual stop · costs on',           dir: 'Short', entry: 60000, stop: 62000, eq: 25000, risk: 2 },
-    { why: 'long · costs OFF reproduces v1.0 exactly', entry: 60000, stop: 58000, eq: 25000, risk: 2, cost: false },
-    { why: 'short · costs OFF',                        dir: 'Short', entry: 60000, stop: 62000, eq: 25000, risk: 2, cost: false },
+    { why: 'long · manual stop · costs on',            entry: ENTRY, stop: STOP, eq: 25000, risk: 2 },
+    { why: 'short · manual stop · costs on',           dir: 'Short', entry: ENTRY, stop: ENTRY + DIST, eq: 25000, risk: 2 },
+    { why: 'long · costs OFF reproduces v1.0 exactly', entry: ENTRY, stop: STOP, eq: 25000, risk: 2, cost: false },
+    { why: 'short · costs OFF',                        dir: 'Short', entry: ENTRY, stop: ENTRY + DIST, eq: 25000, risk: 2, cost: false },
     { why: 'long · ATR stop · live entry',             eq: 25000, risk: 1 },
     { why: 'short · ATR stop · live entry',            dir: 'Short', eq: 25000, risk: 1 },
-    { why: 'fixed cash risk instead of percent',       entry: 60000, stop: 58000, riskCash: 750, eq: 25000 },
-    { why: 'exposure cap binds',                       entry: 60000, stop: 59950, eq: 100000, risk: 5, lev: 1 },
-    { why: 'manual target',                            entry: 60000, stop: 58000, target: 65000, eq: 25000, risk: 2 },
-    { why: 'asymmetric costs (2 bp in, 12 bp out)',    entry: 60000, stop: 58000, eq: 25000, risk: 2, entryBp: 2, exitBp: 12 },
-    { why: 'zero costs by rate, costs still enabled',  entry: 60000, stop: 58000, eq: 25000, risk: 2, entryBp: 0, exitBp: 0 },
+    { why: 'fixed cash risk instead of percent',       entry: ENTRY, stop: STOP, riskCash: 750, eq: 25000 },
+    { why: 'exposure cap binds',                       entry: ENTRY, stop: ENTRY - 50, eq: 100000, risk: 5, lev: 1 },
+    { why: 'manual target',                            entry: ENTRY, stop: STOP, target: TARGET, eq: 25000, risk: 2 },
+    { why: 'asymmetric costs (2 bp in, 12 bp out)',    entry: ENTRY, stop: STOP, eq: 25000, risk: 2, entryBp: 2, exitBp: 12 },
+    { why: 'zero costs by rate, costs still enabled',  entry: ENTRY, stop: STOP, eq: 25000, risk: 2, entryBp: 0, exitBp: 0 },
   ];
 
   for (const c of CASES) {
@@ -754,70 +754,92 @@ export async function plannerChecks() {
 
   // §5: the promise. With costs on, being stopped out costs what you said you
   // would risk — the stop loss AND the round trip, not the stop loss alone.
-  const withCost = await run(sample, { source: plan({ entry: 60000, stop: 58000, eq: 25000, risk: 2 }) });
-  const noCost = await run(sample, { source: plan({ entry: 60000, stop: 58000, eq: 25000, risk: 2, cost: false }) });
+  const withCost = await run(sample, { source: plan({ entry: ENTRY, stop: STOP, eq: 25000, risk: 2 }) });
+  const noCost = await run(sample, { source: plan({ entry: ENTRY, stop: STOP, eq: 25000, risk: 2, cost: false }) });
   const qc = fin(ser(withCost, 't_qty')).at(-1), qn = fin(ser(noCost, 't_qty')).at(-1);
   check(qc < qn, `including costs makes the position SMALLER (${qc.toFixed(6)} vs ${qn.toFixed(6)}), which is the whole point`);
-  const realisedLoss = qc * (2000 + 60000 * 0.0005 + 58000 * 0.0005);
+  const realisedLoss = qc * (DIST + ENTRY * 0.0005 + STOP * 0.0005);
   check(Math.abs(realisedLoss - 500) < 1e-6, `total loss at the stop equals the 500 budgeted (${realisedLoss.toFixed(6)})`);
-  const naiveLoss = qn * (2000 + 60000 * 0.0005 + 58000 * 0.0005);
+  const naiveLoss = qn * (DIST + ENTRY * 0.0005 + STOP * 0.0005);
   check(naiveLoss > 500, `...whereas sizing without costs would have lost ${naiveLoss.toFixed(2)} against the same 500 budget`);
-  check(near(fin(ser(noCost, 't_riskPerUnit')).at(-1), 2000), 'with costs off, risk per unit IS the gross stop distance — v1.0 behaviour exactly');
+  check(near(fin(ser(noCost, 't_riskPerUnit')).at(-1), DIST), 'with costs off, risk per unit IS the gross stop distance — v1.0 behaviour exactly');
 
   // §7: break-even is where the position has paid for itself, verified by
   // simulating the exit rather than by re-reading the formula.
   const be = fin(ser(withCost, 't_bePx')).at(-1);
-  const pnlAtBe = qc * (be - 60000) - qc * 60000 * 0.0005 - qc * be * 0.0005;
+  const pnlAtBe = qc * (be - ENTRY) - qc * ENTRY * 0.0005 - qc * be * 0.0005;
   check(Math.abs(pnlAtBe) < 1e-6, `exiting at break-even nets exactly zero (${pnlAtBe.toExponential(2)})`);
-  const beShort = fin(ser(await run(sample, { source: plan({ dir: 'Short', entry: 60000, stop: 62000, eq: 25000, risk: 2 }) }), 't_bePx')).at(-1);
-  check(beShort < 60000 && be > 60000, `break-even sits beyond entry in the direction of the trade (long ${be.toFixed(2)}, short ${beShort.toFixed(2)})`);
+  const beShort = fin(ser(await run(sample, { source: plan({ dir: 'Short', entry: ENTRY, stop: ENTRY + DIST, eq: 25000, risk: 2 }) }), 't_bePx')).at(-1);
+  check(beShort < ENTRY && be > ENTRY, `break-even sits beyond entry in the direction of the trade (long ${be.toFixed(2)}, short ${beShort.toFixed(2)})`);
 
   // §8: net R at the target, verified the same way.
-  const tg = await run(sample, { source: plan({ entry: 60000, stop: 58000, target: 65000, eq: 25000, risk: 2 }) });
+  const tg = await run(sample, { source: plan({ entry: ENTRY, stop: STOP, target: TARGET, eq: 25000, risk: 2 }) });
   const q = fin(ser(tg, 't_qty')).at(-1);
   const netR = fin(ser(tg, 't_tgtNetR')).at(-1), grossR = fin(ser(tg, 't_tgtGrossR')).at(-1);
-  const netMoney = q * 5000 - q * 60000 * 0.0005 - q * 65000 * 0.0005;
-  check(Math.abs(netR - netMoney / (q * 2000)) < 1e-9, `net R equals simulated net money divided by one R (${netR.toFixed(4)})`);
+  const netMoney = q * (TARGET - ENTRY) - q * ENTRY * 0.0005 - q * TARGET * 0.0005;
+  check(Math.abs(netR - netMoney / (q * DIST)) < 1e-9, `net R equals simulated net money divided by one R (${netR.toFixed(4)})`);
   check(grossR > netR, `costs make the target worth less than its gross R (${grossR.toFixed(2)} gross, ${netR.toFixed(2)} net) — the panel does not pretend otherwise`);
-  check(Math.abs(grossR - 2.5) < 1e-9, 'a 65,000 target on a 2,000 stop is exactly 2.5R gross');
+  check(Math.abs(grossR - 2.5) < 1e-9, `a target 2.5 stop distances from entry (${TARGET} on a ${DIST} stop) is exactly 2.5R gross`);
 
   // ONE DEFINITION OF R. Distance-to-stop must sit exactly one R beyond live R —
   // the DIFFERENCE is 1.00 on every bar, not the sum —
   // which is only true if both use the same unit.
-  const liveCtx = await run(sample, { source: plan({ entry: 60000, stop: 58000, eq: 25000, risk: 2, stage: 'Active' }) });
+  const liveCtx = await run(sample, { source: plan({ entry: ENTRY, stop: STOP, eq: 25000, risk: 2, stage: 'Active' }) });
   const lr = ser(liveCtx, 't_liveR'), ts = ser(liveCtx, 't_toStopR');
   let rBad = 0, rN = 0;
   for (let i = 0; i < lr.length; i++) {
     if (!Number.isFinite(lr[i]) || !Number.isFinite(ts[i])) continue;
     rN += 1;
-    // Above entry for a long: liveR + toStopR = 1. Below the stop it flips sign,
-    // so the identity is |liveR - (-1)| = toStopR in general.
+    // STOP sits below every bar of the dataset, so the position is never
+    // through its stop here and the identity is the plain one: liveR + 1.
     if (Math.abs((lr[i] + 1) - ts[i]) > 1e-9) rBad += 1;
   }
   check(rN > 0 && rBad === 0, `live R and distance-to-stop use one definition of R on all ${rN} bars`);
 
+  // ...AND THROUGH THE STOP. The same plan with the stop moved into the range
+  // the market trades through: on the bars that close beyond it the position is
+  // past its invalidation, and the signed distance left to the stop is NEGATIVE
+  // (liveR + 1 < 0). main.pine takes math.abs() of it, so the panel prints a
+  // positive "TO STOP" that reads as room still left. That is a product defect,
+  // not a stale test, and it is not fixed here: this is the reproducible case
+  // for the change that will, recorded with today's behaviour and the expected
+  // one. When the product is fixed, known() fails and this becomes a check().
+  const lows = sample.map((r) => r.close).sort((a, b) => a - b);
+  const breachStop = Math.round(lows[Math.floor(lows.length / 4)]);       // a quarter of the closes are below it
+  const breachEntry = Math.ceil(Math.max(...sample.map((r) => r.high))) + DIST;
+  const brCtx = await run(sample, { source: plan({ entry: breachEntry, stop: breachStop, eq: 25000, risk: 2, stage: 'Active' }) });
+  const bl = ser(brCtx, 't_liveR'), bt = ser(brCtx, 't_toStopR');
+  const through = sample.map((r, k) => k).filter((k) => Number.isFinite(bl[k]) && Number.isFinite(bt[k]) && sample[k].close < breachStop);
+  check(through.length > 0, `the scenario is real: ${through.length} of ${sample.length} bars close through a long stop at ${breachStop}`);
+  check(through.every((k) => bl[k] < -1), '...and on every one of them live R is worse than -1R, as it should be');
+  check(through.every((k) => Math.abs(Math.abs(bl[k] + 1) - bt[k]) < 1e-9),
+    'CURRENT BEHAVIOUR: through the stop, distance-to-stop is the unsigned |liveR + 1|');
+  known(through.every((k) => Math.abs((bl[k] + 1) - bt[k]) < 1e-9),
+    'EXPECTED: through the stop, distance-to-stop is signed (liveR + 1 < 0), so it cannot read as room left',
+    'main.pine toStopR uses math.abs(close - stopPx)');
+
   // §11: live P&L, gross and net, against simulation.
   const i = sample.length - 1, px = sample[i].close;
   const qL = ser(liveCtx, 't_qty')[i];
-  check(near(ser(liveCtx, 't_pnlGross')[i], qL * (px - 60000)), 'unrealised gross P&L is quantity times the move');
-  check(near(ser(liveCtx, 't_pnlNet')[i], qL * (px - 60000) - qL * (60000 * 0.0005 + px * 0.0005)),
+  check(near(ser(liveCtx, 't_pnlGross')[i], qL * (px - ENTRY)), 'unrealised gross P&L is quantity times the move');
+  check(near(ser(liveCtx, 't_pnlNet')[i], qL * (px - ENTRY) - qL * (ENTRY * 0.0005 + px * 0.0005)),
     'estimated net P&L subtracts the round trip at the CURRENT price, not at the stop');
 
   // A stop or target on the wrong side is voided, never silently flipped.
-  const v1 = await run(sample, { source: plan({ dir: 'Long', entry: 60000, stop: 61000 }) });
+  const v1 = await run(sample, { source: plan({ dir: 'Long', entry: ENTRY, stop: ENTRY + DIST / 2 }) });
   check(bser(v1, 'planOK').every((v) => v !== 1), 'a long with its stop above entry is voided, not flipped');
-  const v2 = await run(sample, { source: plan({ dir: 'Short', entry: 60000, stop: 59000 }) });
+  const v2 = await run(sample, { source: plan({ dir: 'Short', entry: ENTRY, stop: ENTRY - DIST / 2 }) });
   check(bser(v2, 'planOK').every((v) => v !== 1), 'a short with its stop below entry is voided, not flipped');
   check(fin(ser(v1, 't_qty')).length === 0, 'a voided plan produces no size at all');
-  const v3 = await run(sample, { source: plan({ dir: 'Long', entry: 60000, stop: 58000, target: 59000 }) });
+  const v3 = await run(sample, { source: plan({ dir: 'Long', entry: ENTRY, stop: STOP, target: ENTRY - DIST / 2 }) });
   check(fin(ser(v3, 't_tgtGrossR')).length === 0, 'a target on the wrong side is withheld, not flipped');
   check(fin(ser(v3, 't_qty')).length > 0, '...while the rest of the plan still sizes — a bad target is not a bad stop');
 
   // §24: tick rounding, exercised by substituting a tick the offline runtime
   // does not supply.
-  const tick = await run(sample.slice(-60), { source: symOverride(plan({ entry: 60000.37, stop: 58000.11 }), 'mtick', '0.5') });
+  const tick = await run(sample.slice(-60), { source: symOverride(plan({ entry: ENTRY + 0.37, stop: STOP + 0.11 }), 'mtick', '0.5') });
   const tbl = readTable(tick).join('\n');
-  check(/60000\.50/.test(tbl) && /58000\.00/.test(tbl), `levels are snapped to a 0.5 tick before they are printed`);
+  check(tbl.includes(`${ENTRY}.50`) && tbl.includes(`${STOP}.00`), `levels are snapped to a 0.5 tick before they are printed`);
 }
 
 // ---------------------------------------------------------------------------
@@ -977,10 +999,10 @@ export async function uxChecks() {
   const sample = rows.slice(-200);
   const i = sample.length - 1;
   // Everything default except the one thing a user MUST decide.
-  const bare = await run(sample, { source: plan({ stop: 58000 }) });
+  const bare = await run(sample, { source: plan({ stop: STOP }) });
   const g = (k) => ser(bare, k)[i];
   check(Math.abs(g('t_entry') - sample[i].close) < 1e-9, 'default entry is the current price — no entry mode to choose');
-  check(Math.abs(g('t_target') - (sample[i].close + 2 * (sample[i].close - 58000))) < 1e-6, 'default target is 2R — no target mode to choose');
+  check(Math.abs(g('t_target') - (sample[i].close + 2 * (sample[i].close - STOP))) < 1e-6, 'default target is 2R — no target mode to choose');
   check(Math.abs(g('t_riskBudget') - 100) < 1e-9, 'default risk is 1% of a 10,000 account — no risk mode to choose');
   check(bser(bare, 'planActive')[i] === 0, 'a new plan is PLANNING — no stage to choose');
   check(bser(bare, 'costOn')[i] === 1, 'costs are in the sizing by default, because leaving them out flatters the size');
@@ -1007,11 +1029,11 @@ export async function uxChecks() {
 
   // ---- every Advanced path still computes ----------------------------------
   const ADV = [
-    ['manual planned entry', { entry: 60000, stop: 58000 }, (c) => Math.abs(ser(c, 't_entry')[i] - 60000) < 1e-9],
+    ['manual planned entry', { entry: ENTRY, stop: STOP }, (c) => Math.abs(ser(c, 't_entry')[i] - ENTRY) < 1e-9],
     ['ATR stop', { atrMult: 3 }, (c) => Math.abs(ser(c, 't_stop')[i] - (sample[i].close - 3 * ser(c, 't_patr')[i])) < 1e-6],
-    ['custom target', { stop: 58000, target: 65000 }, (c) => Math.abs(ser(c, 't_target')[i] - 65000) < 1e-9],
-    ['fixed cash risk', { stop: 58000, riskCash: 250 }, (c) => Math.abs(ser(c, 't_riskBudget')[i] - 250) < 1e-9],
-    ['position opened with a fill', { entry: 60000, stop: 58000, stage: 'Active' },
+    ['custom target', { stop: STOP, target: TARGET }, (c) => Math.abs(ser(c, 't_target')[i] - TARGET) < 1e-9],
+    ['fixed cash risk', { stop: STOP, riskCash: 250 }, (c) => Math.abs(ser(c, 't_riskBudget')[i] - 250) < 1e-9],
+    ['position opened with a fill', { entry: ENTRY, stop: STOP, stage: 'Active' },
       (c) => bser(c, 'planActive')[i] === 1 && Number.isFinite(ser(c, 't_liveR')[i])],
   ];
   for (const [why, o, ok] of ADV) {
@@ -1020,8 +1042,8 @@ export async function uxChecks() {
   }
 
   // ---- lifecycle, in the new vocabulary ------------------------------------
-  const planning = readTable(await run(sample, { source: plan({ entry: 60000, stop: 58000 }) })).join('\n');
-  const active = readTable(await run(sample, { source: plan({ entry: 60000, stop: 58000, stage: 'Active' }) })).join('\n');
+  const planning = readTable(await run(sample, { source: plan({ entry: ENTRY, stop: STOP }) })).join('\n');
+  const active = readTable(await run(sample, { source: plan({ entry: ENTRY, stop: STOP, stage: 'Active' }) })).join('\n');
   check(/PLANNING/.test(planning) && /PRICE→ENTRY/.test(planning), 'Position opened OFF reads as PLANNING semantics');
   check(/ACTIVE/.test(active) && /LIVE/.test(active) && /TO STOP/.test(active), 'Position opened ON reads as ACTIVE semantics');
   check(!/Stage/.test(planning) && !/Entry mode/i.test(planning) && !/Risk mode/i.test(planning),
@@ -1060,7 +1082,7 @@ export async function geometryChecks() {
     '...and no CODE reads the visible range, so scrolling does not re-execute 13 request.security calls');
 
   // ---- the coordinates themselves ------------------------------------------
-  const longCtx = await run(sample, { source: plan({ entry: 60000, stop: 58000 }) });
+  const longCtx = await run(sample, { source: plan({ entry: ENTRY, stop: STOP }) });
   const g = (c, k) => ser(c, k)[i];
   const t = sample[i].t;
   check(g(longCtx, 't_boxL') === t, 'the box starts at the last bar, so it never covers a candle that already printed');
@@ -1078,13 +1100,13 @@ export async function geometryChecks() {
   // math.max/math.min over the same two prices gives the same numbers. These
   // assertions are about which price is WHICH EDGE, which is the thing a future
   // sign error would break silently.
-  const entry = 60000, stop = 58000, target = entry + 2 * (entry - stop);
+  const entry = ENTRY, stop = STOP, target = entry + 2 * (entry - stop);
   check(g(longCtx, 't_rwdTop') === target, 'LONG: reward box top is the target');
   check(g(longCtx, 't_rwdBot') === entry, 'LONG: reward box bottom is the entry');
   check(g(longCtx, 't_rskTop') === entry, 'LONG: risk box top is the entry');
   check(g(longCtx, 't_rskBot') === stop, 'LONG: risk box bottom is the stop');
 
-  const sEntry = 60000, sStop = 62000, sTarget = sEntry - 2 * (sStop - sEntry);
+  const sEntry = ENTRY, sStop = ENTRY + DIST, sTarget = sEntry - 2 * (sStop - sEntry);
   const shortCtx = await run(sample, { source: plan({ dir: 'Short', entry: sEntry, stop: sStop }) });
   check(g(shortCtx, 't_rskTop') === sStop, 'SHORT: risk box top is the stop');
   check(g(shortCtx, 't_rskBot') === sEntry, 'SHORT: risk box bottom is the entry');
@@ -1105,7 +1127,7 @@ export async function geometryChecks() {
   // What must move every bar is the PRICES: entry follows the market, so the 2R
   // target and the entry edge the two boxes share move with it. The x-anchor
   // moves every bar too, which the left-edge check above proves.
-  const live = await run(sample, { source: plan({ stop: 58000 }) });
+  const live = await run(sample, { source: plan({ stop: STOP }) });
   const movedTop = new Set(fin(ser(live, 't_rwdTop'))).size;
   const movedShared = new Set(fin(ser(live, 't_rskTop'))).size;
   check(movedTop > 100, `a live-entry plan moves its box prices every bar (${movedTop} distinct reward tops)`);
@@ -1130,7 +1152,7 @@ export async function geometryChecks() {
   // A visual patch that changed a number would be the worst possible outcome, so
   // the plan is recomputed here against the same ground truth the planner suite
   // uses, on the same case.
-  const want = { t_entry: 60000, t_stop: 58000, t_target: 64000, t_riskPerUnit: 2000 + 60000 * 0.0005 + 58000 * 0.0005 };
+  const want = { t_entry: ENTRY, t_stop: STOP, t_target: ENTRY + 2 * DIST, t_riskPerUnit: DIST + ENTRY * 0.0005 + STOP * 0.0005 };
   for (const [k, v] of Object.entries(want)) {
     check(Math.abs(g(longCtx, k) - v) < 1e-9, `${k} unchanged by the visual patch (${g(longCtx, k)})`);
   }

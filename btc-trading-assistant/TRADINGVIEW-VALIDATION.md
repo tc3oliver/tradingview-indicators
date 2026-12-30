@@ -1,7 +1,7 @@
 # TradingView validation
 
 Offline tests are not a compile. PineTS runs the real `main.pine` on Node against
-locally recorded Binance data, which covers the arithmetic, the state machine and
+a committed synthetic dataset, which covers the arithmetic, the state machine and
 the panel contents thoroughly — but it is a reimplementation of Pine, not Pine.
 It does no type checking, it renders nothing, and several of the `syminfo.*`
 values this version reasons about come back `na`. This file separates what is

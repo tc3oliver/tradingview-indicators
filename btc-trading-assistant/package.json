@@ -8,7 +8,9 @@
   "scripts": {
     "test": "node tests/run.mjs && node --max-old-space-size=8192 tools/microstructure/tests/run.mjs",
     "test:pine": "node tests/run.mjs",
+    "test:real": "BTC_DATA=tests/data/btc-4h.json node tests/run.mjs",
     "test:collector": "node --max-old-space-size=8192 tools/microstructure/tests/run.mjs",
+    "fixture": "node tests/fixtures/synthetic.mjs",
     "fetch": "node tools/fetch-4h.mjs",
     "collector": "node tools/microstructure/collector/run.mjs",
     "freeze": "node tools/microstructure/collector/freeze.mjs",

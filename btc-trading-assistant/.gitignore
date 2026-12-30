@@ -1,8 +1,10 @@
 node_modules/
 
-# Test dataset: Binance 4H history, rebuilt with `npm run fetch`. Large, and
-# regenerable, so it is not committed.
+# Exchange history fetched locally with `npm run fetch`, and the tool's old
+# output directory. Never committed: the data terms do not allow redistributing
+# it. The default test dataset is the synthetic one in tests/fixtures/.
 tests/data/
+tools/cache/
 
 # Live M2 prospective capture. This is the study's evidence, not source: raw
 # order-book and trade archives, the manifest, the collector's resume state and

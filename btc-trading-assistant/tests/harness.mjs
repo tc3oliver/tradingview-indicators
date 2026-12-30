@@ -6,14 +6,15 @@
 // returns the chart's own series with no error, so a suite built that way would
 // pass while testing nothing.
 //
-// Symbols are therefore served by a BaseProvider subclass reading locally
-// recorded Binance data. Cross-symbol request.security then resolves offline and
+// Symbols are therefore served by a BaseProvider subclass reading a local
+// dataset (synthetic by default — see tests/fixtures/synthetic.mjs). Cross-symbol request.security then resolves offline and
 // honours lookahead and the [1] offset.
 
 import { PineTS, BaseProvider } from 'pinets';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { instrument } from './build-instrumented.mjs';
+import { DATA_URL, SHA_URL, sha256, decode as decodeRows } from './fixtures/synthetic.mjs';
 
 export const SRC_URL = new URL('../main.pine', import.meta.url);
 // RAW is the SHIPPED file, byte for byte. Every assertion about what the
@@ -109,9 +110,38 @@ export const asMode = (src, m) =>
   m === 'Decision' ? src : rewrite(src, /input\.string\("Decision", "Detail level"/, `input.string("${m}", "Detail level"`, `mode ${m}`);
 
 // ------------------------------------------------------------ market data ---
-const all = JSON.parse(readFileSync(new URL('./data/btc-4h.json', import.meta.url), 'utf8'));
+// The default dataset is the committed synthetic one (tests/fixtures/), and it
+// is verified against its checksum before a single bar is read: a truncated or
+// edited file must stop the run, not quietly change what every test measures.
+// BTC_DATA points the suite at another file instead — locally fetched exchange
+// data, which is never committed and so has no checksum to check.
+function loadRows() {
+  if (process.env.BTC_DATA) return JSON.parse(readFileSync(process.env.BTC_DATA, 'utf8'));
+  const buf = readFileSync(DATA_URL);
+  const want = readFileSync(SHA_URL, 'utf8').split(/\s+/)[0];
+  const got = sha256(buf);
+  if (got !== want) {
+    throw new Error(`tests/fixtures/btc-4h.synthetic.json is corrupt: sha256 ${got}, expected ${want}. ` +
+      'Restore it with `git checkout -- tests/fixtures`, or rebuild it with `npm run fixture`.');
+  }
+  return decodeRows(JSON.parse(buf));
+}
+// Every bar of the dataset; `rows` is the window the suite runs on by default.
+export const allRows = loadRows();
 export const N_DEFAULT = +(process.env.BARS ?? 1500);
-export const rows = all.slice(-N_DEFAULT).filter((r) => r.spotClose != null);
+export const rows = allRows.slice(-N_DEFAULT).filter((r) => r.spotClose != null);
+
+// Plan levels for the tests that pin them, DERIVED from the dataset. They used
+// to be typed in (entry 60,000, stop 58,000), which was only a valid long plan
+// while the market happened to trade above 58,000: once it did not, a live
+// entry sat below its own stop and the plan was — correctly — voided.
+// STOP is below every low in the window, so a long plan built on it is valid on
+// every bar whatever the data does; the rest is laid out from it in the old
+// proportions (a stop 1/30 under the entry, a target 2.5 stop distances above).
+export const STOP = Math.floor(Math.min(...rows.map((r) => r.low)) * 0.95 / 100) * 100;
+export const DIST = Math.max(100, Math.round(STOP / 29 / 100) * 100);
+export const ENTRY = STOP + DIST;
+export const TARGET = ENTRY + 2.5 * DIST;
 
 const H4 = 4 * 3600_000;
 const bar = (t, o, h, l, c, v) => ({
@@ -235,13 +265,24 @@ export const readTable = (ctx) => {
 };
 
 // ------------------------------------------------------------- reporting ----
-export const results = { pass: 0, fail: 0, failures: [] };
-let n = 0;
+export const results = { pass: 0, fail: 0, failures: [], known: [] };
+let n = +(process.env.CHECK_OFFSET ?? 0); // run.mjs numbers the checks across its per-section processes
 export const check = (ok, msg) => {
   n += 1;
   if (ok) results.pass += 1;
   else { results.fail += 1; results.failures.push(msg); }
   console.log(`${String(n).padStart(3)}. ${ok ? '✅' : '❌'} ${msg}`);
+  return ok;
+};
+// A KNOWN PRODUCT DEFECT, kept as a reproducible case. `ok` is the assertion the
+// product SHOULD satisfy and currently does not. While it is false the run
+// reports it and still exits 0; the moment it turns true the run FAILS, so the
+// fix cannot land without this being promoted to a plain check().
+export const known = (ok, msg, why) => {
+  n += 1;
+  if (ok) { results.fail += 1; results.failures.push(`${msg} — recorded as a known issue but now holds: make it a check()`); }
+  else results.known.push(`${msg} (${why})`);
+  console.log(`${String(n).padStart(3)}. ${ok ? '❌ no longer reproduces:' : '⚠️  KNOWN ISSUE'} ${msg}`);
   return ok;
 };
 export const note = (txt) => console.log(`       ${txt}`);

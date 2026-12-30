@@ -1,4 +1,13 @@
-// Builds one 4H-aligned dataset for BTCUSDT perpetual from free Binance sources.
+// OPTIONAL. Builds a 4H-aligned dataset for BTCUSDT perpetual from Binance's
+// public endpoints, for running the suite against recent real data on your own
+// machine. Nothing needs it: `npm test` runs on the committed synthetic dataset
+// in tests/fixtures/ and never touches the network.
+//
+// DO NOT COMMIT WHAT THIS WRITES. Binance's public-data terms
+// (https://github.com/binance/binance-public-data/blob/master/TERMS_AND_CONDITIONS.md)
+// do not allow redistributing the data, and this repository is public. The
+// output directory, tests/data/, is gitignored — leave it that way, and keep
+// the data out of issues, pull requests and CI artifacts as well.
 //
 //   klines   fapi/v1/klines                     4H      2019-09-08 ->
 //   OI       data.binance.vision metrics dump   5m      2020-09-01 ->
@@ -7,9 +16,12 @@
 // Everything is resampled onto the 4H kline grid. OI and funding are sampled at
 // the value in force AT BAR CLOSE, which is what a bar-close strategy can see.
 //
-// Output: cache/btc-4h.json  — one row per 4H bar, plus cache/raw/* for reuse.
+// Output: tests/data/btc-4h.json — one row per 4H bar, plus tests/data/raw/*
+// for reuse. The raw files are reused whatever --from/--to say; delete
+// tests/data/raw/ to fetch a different range.
 //
-// Usage: node fetch.mjs [--from 2020-09-01] [--to 2026-09-05]
+// Usage: node tools/fetch-4h.mjs [--from 2020-09-01] [--to 2026-09-05]
+//        BTC_DATA=tests/data/btc-4h.json node tests/run.mjs
 import { writeFileSync, readFileSync, existsSync, mkdirSync } from 'node:fs';
 import { inflateRawSync, constants as zc } from 'node:zlib';
 
@@ -18,7 +30,7 @@ const arg = (k, d) => { const i = process.argv.indexOf(k); return i > 0 ? proces
 const FROM = Date.parse(arg('--from', '2020-09-01') + 'T00:00:00Z');
 const TO = Date.parse(arg('--to', new Date(Date.now() - 86400_000).toISOString().slice(0, 10)) + 'T00:00:00Z');
 
-const DIR = new URL('./cache/', import.meta.url).pathname;
+const DIR = new URL('../tests/data/', import.meta.url).pathname;
 const RAW = DIR + 'raw/';
 mkdirSync(RAW, { recursive: true });
 
@@ -243,4 +255,4 @@ writeFileSync(DIR + 'report.json', JSON.stringify(report, null, 2));
 
 log('\n--- integrity ---');
 log(JSON.stringify(report, null, 2));
-log(`\nwrote cache/btc-4h.json (${(JSON.stringify(rows).length / 1e6).toFixed(1)} MB)`);
+log(`\nwrote tests/data/btc-4h.json (${(JSON.stringify(rows).length / 1e6).toFixed(1)} MB)`);
