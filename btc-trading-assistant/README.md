@@ -252,8 +252,8 @@ An alert is a notification. The stop order on your exchange protects the positio
 - **Plan lines can cross the panel.** The entry, stop, target, break-even and R lines
   are drawn over its text, where they look like a strike-through of the numbers. Move
   the panel with `Position`, or set `Draw the plan on the chart` to `Off`.
-  TradingView's current-price label on the right axis can also overlap the panel's
-  right edge.
+  TradingView's dashed current-price line no longer crosses it, but the price label on
+  the right axis can still overlap the panel's right edge.
 - **Below one order step, `COST IF STOPPED` on Plan detail reads `n/a ()`.** There is
   no size, so there is no cost.
 - **Not everything is confirmed on TradingView.** Of 77 checks on real charts, 59

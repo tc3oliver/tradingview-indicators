@@ -65,9 +65,11 @@ rate` and `Alert timing`.
 - **The panel is drawn in front of the candles** (`behind_chart = false`). TradingView
   drew the candles over its text. The panel is opaque, so it now hides the candles
   behind it: at the default `Middle right` these can be the most recent ones. Change
-  `Position` or `Panel size`, or drag the chart to the left. The plan lines still
-  cross the panel. A chart that already has the indicator shows the change only after
-  you remove it and add it again.
+  `Position` or `Panel size`, or drag the chart to the left to leave empty space on
+  the right. The default position is unchanged. The plan lines still cross the panel.
+  TradingView's dashed current-price line no longer does, but the price label on the
+  right axis can still overlap the panel's right edge. **An indicator already on a
+  chart must be removed and added again for this to take effect.**
 - **No row is dropped without notice.** The table has room for more rows than any
   combination of settings and warnings produces.
 
