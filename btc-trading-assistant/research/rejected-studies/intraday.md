@@ -1,5 +1,7 @@
 # Rejected: intraday and short-horizon directional strategies (IT1, IT2, IT3)
 
+Licence: [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/). Data sources and their terms: [DATA-SOURCES.md](../DATA-SOURCES.md).
+
 **Read this before proposing any intraday setup.** Three pre-registered studies on
 Binance BTCUSDT, 2020-01 → 2026-09, tested and rejected the following. They are
 not open questions; re-testing them is repeating work that has already been done

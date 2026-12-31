@@ -1,5 +1,7 @@
 # Migration record
 
+Licence: [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/). The whole research directory uses one licence, so it covers this record too. Data sources and their terms: [DATA-SOURCES.md](./DATA-SOURCES.md).
+
 This directory replaces five standalone projects. They were deleted from the
 working tree rather than moved to an `archive/` folder, because git history is
 already the archive and a folder full of dead code is not a record, it is a

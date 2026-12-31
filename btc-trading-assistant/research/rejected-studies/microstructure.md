@@ -1,5 +1,7 @@
 # Microstructure research line — M1, M2, M2-H
 
+Licence: [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/). Data sources and their terms: [DATA-SOURCES.md](../DATA-SOURCES.md).
+
 Condensed from the `btc-microstructure/` project, which has been deleted. Git history is
 the archive; the commits named at the bottom of this file hold the full sources.
 
