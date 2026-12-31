@@ -20,17 +20,22 @@ on them.
   - The datasets are provided under CC BY-NC-SA 4.0 (clause 3.1). Commercial use needs a separate written licence
     from Binance, except the personal trading the terms describe (clauses 3.4 and 3.5).
   - Data "derived from, calculated with, or extracted from the Datasets" is governed by the same terms (clause 2.4).
-  - The datasets may not be hosted, sold or sub-licensed (clause 4.4).
-  - A storage, computing or AI provider may process the data only on your behalf, and may not retain it or use it to
-    train or improve models (clause 4.6).
+  - The datasets and derivative data feeds may not be licensed, sub-licensed, sold, rented, leased, hosted or
+    commercially exploited, "except to the extent necessary for the personal trading and processing arrangements
+    expressly permitted". The exception does not allow making them available to others for their own use or download
+    (clause 4.4).
+  - For an otherwise permitted use, a storage, computing or AI provider may access the datasets or derived research
+    results solely as your processor and only as far as necessary. The provider may not retain them beyond the
+    processing, use them for model training or improvement, use them for its own purposes, or make them available to
+    others for their own use. Anything beyond that needs Binance's prior written consent (clause 4.6).
   - A redistributed derivative work must credit Binance Vision and stay under CC BY-NC-SA 4.0 (clause 4.7).
 
 ## Binance API
 
 - **Source:** public REST endpoints (`fapi.binance.com`) and WebSocket streams (`fstream.binance.com`).
 - **Terms:** [Binance API Market Data Terms](https://bin.bnbstatic.com/static/cms/cg08ou2ak0tn7mcplvfg/file/357e770240217327e18cb0709bffb5012253c00efaa7b52eb96add4d2fdb99c9.pdf),
-  version 1.0, last updated 2026-12-04. The Binance Vision FAQ (question 1) says these terms cover data from the
-  public REST endpoints and WebSocket streams.
+  version 1.0, last updated 2026-12-04. The Binance Vision FAQ (question 1) says these terms govern data
+  obtained through "covered public REST API endpoints or WebSocket streams".
 - **Restrictions:**
   - The datasets are provided under CC BY-NC-SA 4.0 (clause 3.1). Commercial use needs a separate written licence
     from Binance (clause 3.4).
@@ -58,8 +63,9 @@ on them.
 
 ## Which document names which source
 
-This table comes from a keyword search, so it shows which sources a document names. Naming a source does not prove
-that its data was used.
+This table covers Binance and Tardis only; other providers that the documents name are listed under
+[Not confirmed](#not-confirmed). It comes from a keyword search, so it shows which sources a document names. Naming a
+source does not prove that its data was used.
 
 | Document | Binance | Tardis |
 |---|---|---|
@@ -81,5 +87,10 @@ that its data was used.
 - The [Binance Terms of Use](https://www.binance.com/en/about-legal/terms), which both sets of Binance terms refer to,
   could not be read: the page returned no content.
 - Whether the API Market Data Terms linked above are the latest version. The developer site returned no content either.
-- `rejected-studies/intraday.md` also mentions Coinbase. Whether it uses Coinbase data, and from where, was not
-  confirmed.
+- Whether the API Market Data Terms cover the futures endpoints listed above. Clause 2.1 names the developer
+  documentation site "and associated endpoints", but does not name `fapi.binance.com` or `fstream.binance.com`.
+- Whether the documents use data from the other providers they name, and from where. The terms of these providers were
+  not checked:
+  - `MIGRATION.md` mentions Glassnode.
+  - `rejected-studies/intraday.md` mentions Bitfinex, Bitstamp, CME, Coinbase and Kraken.
+  - `rejected-studies/market-regime.md` mentions Amberdata, CoinGlass, CryptoQuant, Glassnode and Kaiko.
