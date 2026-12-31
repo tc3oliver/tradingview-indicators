@@ -20,9 +20,8 @@ does the arithmetic. The last row of the panel says so on every screen:
 
 1. Open TradingView → Pine Editor.
 2. Paste [`main.pine`](./main.pine) and choose **Add to chart**.
-3. Use a chart of 4H or below, with normal candles. 15m, 1H and 4H are the
-   intended timeframes. 5m runs offline but has not been confirmed on
-   TradingView. Above 4H the script stops with an error.
+3. Use a chart of 4H or below, with normal candles. 5m, 15m, 1H and
+   4H have been checked on TradingView. Above 4H the script stops with an error.
 
 The market view needs no settings.
 
@@ -202,7 +201,8 @@ three main lines and the boxes, or nothing.
 
 **If the lines are at the wrong height,** switch on `Daily 200MA`. If that line is
 wrong too, the indicator is on the wrong price scale: right-click its name →
-**Pin to Scale** → the scale the candles use.
+**Pin to Scale** → the scale the candles use. Do not choose **No Scale**: the plan
+lines stay correct there, but `Daily 200MA` is drawn at the wrong price.
 
 ---
 
@@ -245,14 +245,23 @@ An alert is a notification. The stop order on your exchange protects the positio
   its value as well: 50 USDT on Binance's BTCUSDT perpetual at the time of writing.
 - **Market data is only as good as the feeds.** A stale feed has its readings
   withdrawn. A USD-valued open-interest feed is rejected, because it moves with price.
-- **Lines can cross the panel.** TradingView can draw its current-price line and the
-  plan lines over the panel, where they look like a strike-through of the numbers:
-  move the panel with `Position`, set `Draw the plan on the chart` to `Off`, or turn
-  off the current-price line in TradingView's chart settings.
-- **Not yet confirmed on TradingView.** The tests run offline, in a
-  reimplementation of Pine that does not check types or draw anything.
-  [`TRADINGVIEW-VALIDATION.md`](./TRADINGVIEW-VALIDATION.md) lists what must be
-  checked on a real chart.
+- **The panel hides the candles behind it.** It is opaque and drawn in front of them.
+  At the default `Middle right` it can fully hide the most recent candles, most of all
+  with Market detail. Change `Position` or `Panel size`, or drag the chart to the left
+  to leave empty space on the right.
+- **Plan lines can cross the panel.** The entry, stop, target, break-even and R lines
+  are drawn over its text, where they look like a strike-through of the numbers. Move
+  the panel with `Position`, or set `Draw the plan on the chart` to `Off`.
+  TradingView's dashed current-price line no longer crosses it, but the price label on
+  the right axis can still overlap the panel's right edge.
+- **Below one order step, `COST IF STOPPED` on Plan detail reads `n/a ()`.** There is
+  no size, so there is no cost.
+- **Not everything is confirmed on TradingView.** Of 77 checks on real charts, 59
+  passed, 5 passed after a correction and 13 are not verified. Among those 13 are
+  gaps in the data, Renko charts, and the size and liquidation price against an
+  exchange's own figures.
+  [`TRADINGVIEW-VALIDATION.md`](./TRADINGVIEW-VALIDATION.md) has every result, and how
+  to check the rest yourself.
 
 To find price levels to plan against, use the separate
 [`session-highs-and-lows-indicator`](../session-highs-and-lows-indicator/).

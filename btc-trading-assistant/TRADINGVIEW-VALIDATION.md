@@ -4,11 +4,15 @@ Offline tests are not a compile. They run the real `main.pine` in PineTS, a
 reimplementation of Pine that checks no types, draws nothing and has no live feed.
 This list is what must be checked on TradingView itself.
 
-**Version under test: 2.0.0. Status: no item has been performed on it.**
+**Version under test: 2.0.0. Of 77 items, 59 passed, 5 failed and passed after a
+correction, and 13 are not verified.** See [Results](#results).
 
-A result counts only for the version it was obtained on. Results recorded earlier,
-including those of KAN-72, apply to the versions tested then and must be
-repeated for 2.0.0.
+After those results, one setting was added to the script: `behind_chart = false`. The
+compile, the four screens and items 48–55 were then
+[repeated and passed](#repeated-with-the-panel-in-front-of-the-candles). The other
+results are from the build before it.
+
+A result counts only for the version it was obtained on.
 
 For each item record the date, the commit, the symbol and timeframe, **pass**,
 **fail** or **not found**, and a screenshot of any failure. Defaults apply unless
@@ -155,6 +159,138 @@ Create the alert with **Any alert() function call**. Use a small, unimportant pr
 | 75 | Wait for a market event on 15m and on 4H | One alert when the first chart bar of the new 4H period closes. On 4H that is four hours after the bar it describes |
 | 76 | Find a bar with two or more new `EVENT` rows on Market detail | Exactly one alert, listing every event joined with ` + `, feed failures first, and not cut short |
 | 77 | Compare an alert with the `EVENT` rows of that bar | The same events and values |
+
+## Results
+
+Obtained on 30 and 31 December 2026 on `BINANCE:BTCUSDT.P`, 5m unless noted.
+Dates are UTC+8. `12-30/31` means the exact day was not recorded.
+
+**Commit** is the one the item was performed on. `32cb3c8` is the last build before
+the panel was moved in front of the candles. For a result on `a18b980` or
+`8cece40`, the code that the item uses did not change up to `32cb3c8`.
+**Fixed, then pass** means the item failed first, the script was corrected, and the
+item was performed again.
+
+| # | Result | Commit | Date | Notes |
+|---|---|---|---|---|
+| 1 | pass | `32cb3c8` | 12-31 | No error, no warning |
+| 2 | pass | `32cb3c8` | 12-31 | 5m, 15m, 1H and 4H all show readings |
+| 3 | pass | `32cb3c8` | 12-31 | Stops on 1D and lists the supported timeframes |
+| 4 | pass | `a18b980` | 12-30 | 5m, 1,311 bars, recalculated in 3.4 s, no error while panning and zooming. Smoothness was not compared with another indicator |
+| 5 | fixed, then pass | `8cece40` | 12-30/31 | It used the reported step, 0.000001. Now `step used` is 0.001 and the state `LINEAR` |
+| 6 | pass | `a18b980` | 12-30 | The three default feeds read `FRESH` |
+| 7 | pass | `a18b980` | 12-30 | No field received a value typed for another one. The position, fill, manual entry and cost fields went back to their defaults |
+| 8 | pass | `a18b980` | 12-30 | Defaults first, then exactly what was typed |
+| 9 | pass | `32cb3c8` | 12-31 | 5m, market alerts: the 1.2.5 alert sent the old format, the new one the new format. The old plan message could not be produced, so it was not compared |
+| 10 | pass | `32cb3c8` | 12-31 | 33 settings, `Trade plan` first |
+| 11 | pass | `a18b980` | 12-30 | |
+| 12 | pass | `a18b980` | 12-30 | |
+| 13 | **not verified** | — | — | Needs a person who has not seen the script |
+| 14 | pass | `32cb3c8` | 12-31 | All stages |
+| 15 | pass | `32cb3c8` | 12-31 | No row cut |
+| 16 | pass | `32cb3c8` | 12-31 | |
+| 17 | pass | `32cb3c8` | 12-31 | |
+| 18 | pass | `32cb3c8` | 12-31 | On an ETH chart |
+| 19 | pass | `32cb3c8` | 12-31 | Nothing cut. The grey secondary text is rather faint |
+| 20 | **not verified** | `a18b980` | — | Only one snapshot per timeframe, not a session. The panel did not cover the header; on 1H the current-price label crossed the panel once |
+| 21 | pass | `a18b980` | 12-30 | |
+| 22 | pass | `a18b980` | 12-30 | |
+| 23 | pass | `a18b980` | 12-30 | `ALIGNED` on all four |
+| 24 | pass | `32cb3c8` | 12-31 | 5m across 04:00. Title and readings changed together; values that had not arrived read `n/a` |
+| 25 | pass | `32cb3c8` | 12-31 | Loaded at 00:15 and again at 01:16: all 25 rows the same |
+| 26 | pass | `a18b980` | 12-30 | 4H: 38.00% by hand and on the panel |
+| 27 | **not verified** | `a18b980` | — | The part with a year of history passed. No gap was found since 2022, so the part after a missing bar was not seen |
+| 28 | pass | `a18b980` | 12-30 | |
+| 29 | pass | `a18b980` | 12-30 | `Cannot compute`, no rank |
+| 30 | pass | `a18b980` | 12-30 | With a US stock as reference: `STALE` or the missing data named, no wrong value |
+| 31 | pass | `32cb3c8` | 12-30, 12-31 | `on time` on an ordinary day and at 00:02 UTC. A late daily bar did not occur |
+| 32 | pass | `a18b980` | 12-30 | |
+| 33 | pass | `a18b980` | 12-30 | With a delisted symbol |
+| 34 | **not verified** | — | — | No 4H gap found since 2022 |
+| 35 | **not verified** | — | — | No 4H gap found since 2022 |
+| 36 | **not verified** | — | — | No 4H gap found since 2022 |
+| 37 | pass | `32cb3c8` | 12-31 | At 04:00 and 08:00: `TIME MISMATCH` or `1 BAR OLD` until open interest arrived, about 28–31 seconds later |
+| 38 | **not verified** | — | — | Open interest always arrived before the first 5m bar closed, so the case did not occur |
+| 39 | **not verified** | — | — | No bar priced at zero or below was found |
+| 40 | pass | `32cb3c8` | 12-31 | |
+| 41 | pass | `a18b980` | 12-30 | |
+| 42 | **not verified** | `8cece40` | — | The step was wrong, was corrected, and the size is now a multiple of 0.001. It was not compared with an exchange's order ticket |
+| 43 | fixed, then pass | `32cb3c8` | 12-31 | `BELOW MINIMUM ORDER` and `no order can be placed`. `COST IF STOPPED` still reads `n/a ()`, a known limit |
+| 44 | **not verified** | `a18b980` | — | Matches the published formula. Not compared with an exchange's own figure |
+| 45 | pass | `a18b980` | 12-30 | |
+| 46 | **not verified** | `a18b980` | — | Heikin Ashi passed. Renko was not available on the TradingView plan used |
+| 47 | fixed, then pass | `8cece40` | 12-30/31 | The coin-margined perpetual was sized. Now it, the dated USD contract and the CME future are blocked, and the other three are sized |
+| 48 | pass | `a18b980` | 12-30/31 | |
+| 49 | pass | `a18b980` | 12-30/31 | |
+| 50 | pass | `a18b980` | 12-30/31 | |
+| 51 | pass | `a18b980` | 12-30/31 | |
+| 52 | pass | `a18b980` | 12-30/31 | |
+| 53 | pass | `a18b980` | 12-30/31 | |
+| 54 | pass | `a18b980` | 12-30/31 | |
+| 55 | pass | `a18b980` | 12-30/31 | With the stop at 47,940.9 instead of 72,940.9 |
+| 56 | pass | `a18b980` | 12-30/31 | Four timeframes, and manual vertical zoom |
+| 57 | **not verified** | — | — | Not applicable: 53–56 did not fail |
+| 58 | pass | `a18b980` | 12-30/31 | Recorded. Normally A = B and C = D. On No Scale, B is about 3 pixels higher |
+| 59 | pass | `a18b980` | 12-30/31 | Recorded, **with a finding**: on No Scale the plan lines are correct, but `Daily 200MA` was drawn near 48,700 instead of 68,197. Do not use No Scale |
+| 60 | pass | `32cb3c8` | 12-31 | 5m |
+| 61 | pass | `32cb3c8` | 12-31 | |
+| 62 | pass | `32cb3c8` | 12-31 | |
+| 63 | pass | `32cb3c8` | 12-31 | |
+| 64 | pass | `32cb3c8` | 12-31 | |
+| 65 | fixed, then pass | `8cece40` | 12-30/31 | The script runs twice at the close of a bar, which sent a wrong message. Now nothing is sent |
+| 66 | fixed, then pass | `8cece40` | 12-30/31 | Long and short, at both timings: nothing on the bar that closes back inside, one message on the later break |
+| 67 | pass | `32cb3c8` | 12-31 | |
+| 68 | pass | `32cb3c8` | 12-31 | On a stock with delayed data, at its market open |
+| 69 | pass | `32cb3c8` | 12-31 | Both timings |
+| 70 | pass | `32cb3c8` | 12-31 | |
+| 71 | pass | `32cb3c8` | 12-31 | On a stock, with alerts created before its market open |
+| 72 | **not verified** | — | — | The loading bar was not compared with a lower timeframe in a fast market |
+| 73 | pass | `32cb3c8` | 12-30 23:50 to 12-31 00:10 | The 5m highs and lows read live were the same after a reload. This sample only |
+| 74 | pass | `32cb3c8` | 12-31 | With the chart's tab closed. The whole browser was not closed |
+| 75 | pass | `32cb3c8` | 12-31 | 5m, 15m and 4H, one alert each time |
+| 76 | pass | `32cb3c8` | 12-31 | Two events in one alert, joined with ` + `. A feed failure among them did not occur, so its place in the order was not seen |
+| 77 | pass | `32cb3c8` | 12-31 | |
+
+### Repeated with the panel in front of the candles
+
+On 2026-12-31, `BINANCE:BTCUSDT.P`, with `main.pine` of sha256
+`68fae815959b801829ba79ea7962c1e6b28e854b7168c3fa73d5dd1a048dfeee`. No alert was
+created, so no alert item was repeated. Item 56 was not repeated either.
+
+| Checked | Result | Seen |
+|---|---|---|
+| Compile and load (1, 2) | pass | No error, no warning. Loads on 5m, 15m, 1H and 4H |
+| Candles against the panel | pass | They no longer cross the text on any of the four screens, on a dark and a light theme. The grey secondary text is still faint |
+| 48 | pass | Long: reward box above the risk box. Short: the reverse |
+| 49 | pass | `Off`: nothing. `Entry, stop, target`: three lines and two boxes. `Full`: those plus break-even and 1R / 2R / 3R |
+| 50 | pass | The boxes start at the last bar and are 16 bars wide. The lines span the chart |
+| 51 | pass | No extra object after repeated stop changes, and one stop line |
+| 52 | pass | The fills are distinguishable on both themes. The boxes lie to the right of the last bar and cover no candle |
+| 53 | pass | `Daily 200MA` at about 68,125, on the candles' price scale |
+| 54 | pass | The same scale |
+| 55 | pass | Entry, stop, target, break-even and R lines match the panel, long and short |
+| Lines against the panel | recorded | The plan lines still cross the panel, over its text; with `Off` none does. TradingView's dashed current-price line no longer crosses it (checked with `Off`). The current-price label on the right axis can still overlap the panel's right edge |
+| Panel against the candles | recorded | The panel is opaque and hides the candles behind it. At `Middle right` the most recent ones can be fully hidden, most of all with Market detail |
+
+### Not verified: how to check it yourself
+
+The reason is in the notes above. "Not verified" is not a pass.
+
+| # | Check |
+|---|---|
+| 13 | Ask someone who has not seen the script to size a long. Note where they stop |
+| 20 | Leave the panel at `Middle right` for a whole session on each of the four timeframes |
+| 27 | After an exchange outage that lost a 4H bar, check that `VOLATILITY` still has a level and a rank |
+| 34 | In bar replay, find a period where one feed lacks a 4H bar. Its rows should read `TIME MISMATCH` or a late state |
+| 35 | After a 4H bar that the whole market lacks, `TREND` should read `INSUFFICIENT SAMPLE` for 13 bars |
+| 36 | The first reading after such a gap should keep the state from before it |
+| 38 | When open interest is more than five minutes late, compare a 5m and a 4H chart |
+| 39 | On a custom symbol with such a bar, ATR and trend should read `INSUFFICIENT SAMPLE` for 14 bars |
+| 42 | Type the panel's size into your exchange's order ticket and see whether it is accepted |
+| 44 | Compare with your exchange's liquidation price at the same leverage and maintenance margin rate, on isolated margin |
+| 46 | Open a Renko chart. The warning should show, and a live entry or an ATR stop should not be sized |
+| 57 | Only needed if one of 53–56 fails for you |
+| 72 | Create an alert in a fast market and look for missed crossings on a 1m chart |
 
 ## What the offline suite already covers
 
