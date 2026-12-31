@@ -62,6 +62,9 @@ rate` and `Alert timing`.
   equal to the low, it reads `cannot compute` and says why.
 - **The last row** is now `NO VALIDATED ENTRY SIGNAL · you choose direction and
   stop`, on every screen.
+- **The script is set to draw in front of the candles** (`behind_chart = false`). On
+  TradingView the candles were drawn over the panel's text. A chart that already has
+  the indicator shows the change only after you remove it and add it again.
 - **No row is dropped without notice.** The table has room for more rows than any
   combination of settings and warnings produces.
 
@@ -153,9 +156,14 @@ instead of printing a normal-looking one.
 
 #### Known limits
 
-- None of this release has been confirmed on TradingView. The offline runtime does
-  no type checking and differs from TradingView in how it serves a bar that one
-  feed lacks; `TRADINGVIEW-VALIDATION.md` lists what to check live.
+- Of 77 checks on TradingView, 59 passed, 5 passed after a correction and 13 are not
+  verified. Gaps in the data are among the 13: none was found to test on, and the
+  offline runtime differs from TradingView in how it serves a bar that one feed
+  lacks. `TRADINGVIEW-VALIDATION.md` has every result.
+- **Do not pin the indicator to `No Scale`.** The plan lines stay correct there, but
+  the `Daily 200MA` line is drawn at the wrong price.
+- Below one order step, `COST IF STOPPED` on Plan detail reads `n/a ()`. The size
+  and loss rows say that no order can be placed.
 
 ### Trade and alert correctness
 

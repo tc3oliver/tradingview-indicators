@@ -2,7 +2,7 @@
 // © tc3oliver
 
 //@version=6
-indicator("BTC Trading Assistant", overlay = true, max_bars_back = 2500,
+indicator("BTC Trading Assistant", overlay = true, behind_chart = false, max_bars_back = 2500,
      max_lines_count = 20, max_boxes_count = 5, max_labels_count = 5)
 
 // ============================================================================
