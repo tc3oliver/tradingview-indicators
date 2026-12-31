@@ -89,8 +89,8 @@ source does not prove that its data was used.
 - Whether the API Market Data Terms linked above are the latest version. The developer site returned no content either.
 - Whether the API Market Data Terms cover the futures endpoints listed above. Clause 2.1 names the developer
   documentation site "and associated endpoints", but does not name `fapi.binance.com` or `fstream.binance.com`.
-- Whether the documents use data from the other providers they name, and from where. The terms of these providers were
-  not checked:
+- Other providers. The documents mention the providers below. Whether they use data from them was not confirmed, and
+  the terms of these providers were not checked:
   - `MIGRATION.md` mentions Glassnode.
   - `rejected-studies/intraday.md` mentions Bitfinex, Bitstamp, CME, Coinbase and Kraken.
   - `rejected-studies/market-regime.md` mentions Amberdata, CoinGlass, CryptoQuant, Glassnode and Kaiko.
