@@ -62,9 +62,12 @@ rate` and `Alert timing`.
   equal to the low, it reads `cannot compute` and says why.
 - **The last row** is now `NO VALIDATED ENTRY SIGNAL · you choose direction and
   stop`, on every screen.
-- **The script is set to draw in front of the candles** (`behind_chart = false`). On
-  TradingView the candles were drawn over the panel's text. A chart that already has
-  the indicator shows the change only after you remove it and add it again.
+- **The panel is drawn in front of the candles** (`behind_chart = false`). TradingView
+  drew the candles over its text. The panel is opaque, so it now hides the candles
+  behind it: at the default `Middle right` these can be the most recent ones. Change
+  `Position` or `Panel size`, or drag the chart to the left. The plan lines still
+  cross the panel. A chart that already has the indicator shows the change only after
+  you remove it and add it again.
 - **No row is dropped without notice.** The table has room for more rows than any
   combination of settings and warnings produces.
 

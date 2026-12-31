@@ -245,10 +245,15 @@ An alert is a notification. The stop order on your exchange protects the positio
   its value as well: 50 USDT on Binance's BTCUSDT perpetual at the time of writing.
 - **Market data is only as good as the feeds.** A stale feed has its readings
   withdrawn. A USD-valued open-interest feed is rejected, because it moves with price.
-- **Lines can cross the panel.** TradingView can draw its current-price line and the
-  plan lines over the panel, where they look like a strike-through of the numbers:
-  move the panel with `Position`, set `Draw the plan on the chart` to `Off`, or turn
-  off the current-price line in TradingView's chart settings.
+- **The panel hides the candles behind it.** It is opaque and drawn in front of them.
+  At the default `Middle right` it can fully hide the most recent candles, most of all
+  with Market detail. Change `Position` or `Panel size`, or drag the chart to the left
+  to leave empty space on the right.
+- **Plan lines can cross the panel.** The entry, stop, target, break-even and R lines
+  are drawn over its text, where they look like a strike-through of the numbers. Move
+  the panel with `Position`, or set `Draw the plan on the chart` to `Off`.
+  TradingView's current-price label on the right axis can also overlap the panel's
+  right edge.
 - **Below one order step, `COST IF STOPPED` on Plan detail reads `n/a ()`.** There is
   no size, so there is no cost.
 - **Not everything is confirmed on TradingView.** Of 77 checks on real charts, 59

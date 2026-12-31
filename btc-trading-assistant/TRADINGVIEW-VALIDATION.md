@@ -7,9 +7,10 @@ This list is what must be checked on TradingView itself.
 **Version under test: 2.0.0. Of 77 items, 59 passed, 5 failed and passed after a
 correction, and 13 are not verified.** See [Results](#results).
 
-**Still open:** those results were obtained before `behind_chart = false` was added,
-which is the only change to the script since. A repeat with that setting, covering
-the panel, the drawings and the price scale, is not recorded here yet.
+After those results, one setting was added to the script: `behind_chart = false`. The
+compile, the four screens and items 48–55 were then
+[repeated and passed](#repeated-with-the-panel-in-front-of-the-candles). The other
+results are from the build before it.
 
 A result counts only for the version it was obtained on.
 
@@ -249,6 +250,27 @@ item was performed again.
 | 75 | pass | `32cb3c8` | 12-31 | 5m, 15m and 4H, one alert each time |
 | 76 | pass | `32cb3c8` | 12-31 | Two events in one alert, joined with ` + `. A feed failure among them did not occur, so its place in the order was not seen |
 | 77 | pass | `32cb3c8` | 12-31 | |
+
+### Repeated with the panel in front of the candles
+
+On 2026-12-31, `BINANCE:BTCUSDT.P`, with `main.pine` of sha256
+`68fae815959b801829ba79ea7962c1e6b28e854b7168c3fa73d5dd1a048dfeee`. No alert was
+created, so no alert item was repeated. Item 56 was not repeated either.
+
+| Checked | Result | Seen |
+|---|---|---|
+| Compile and load (1, 2) | pass | No error, no warning. Loads on 5m, 15m, 1H and 4H |
+| Candles against the panel | pass | They no longer cross the text on any of the four screens, on a dark and a light theme. The grey secondary text is still faint |
+| 48 | pass | Long: reward box above the risk box. Short: the reverse |
+| 49 | pass | `Off`: nothing. `Entry, stop, target`: three lines and two boxes. `Full`: those plus break-even and 1R / 2R / 3R |
+| 50 | pass | The boxes start at the last bar and are 16 bars wide. The lines span the chart |
+| 51 | pass | No extra object after repeated stop changes, and one stop line |
+| 52 | pass | The fills are distinguishable on both themes. The boxes lie to the right of the last bar and cover no candle |
+| 53 | pass | `Daily 200MA` at about 68,125, on the candles' price scale |
+| 54 | pass | The same scale |
+| 55 | pass | Entry, stop, target, break-even and R lines match the panel, long and short |
+| Lines against the panel | recorded | The plan lines still cross the panel, over its text; with `Off` none does. TradingView's dashed current-price line no longer crosses it (checked with `Off`). The current-price label on the right axis can still overlap the panel's right edge |
+| Panel against the candles | recorded | The panel is opaque and hides the candles behind it. At `Middle right` the most recent ones can be fully hidden, most of all with Market detail |
 
 ### Not verified: how to check it yourself
 
