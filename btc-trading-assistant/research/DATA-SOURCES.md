@@ -22,8 +22,9 @@ on them.
   - Data "derived from, calculated with, or extracted from the Datasets" is governed by the same terms (clause 2.4).
   - The datasets and derivative data feeds may not be licensed, sub-licensed, sold, rented, leased, hosted or
     commercially exploited, "except to the extent necessary for the personal trading and processing arrangements
-    expressly permitted". The exception does not allow making them available to others for their own use or download
-    (clause 4.4).
+    expressly permitted in these API Market Data Terms". That is the wording of the Vision terms themselves, although
+    they are a different document from the API Market Data Terms. The exception does not allow making them available to
+    others for their own use or download (clause 4.4).
   - For an otherwise permitted use, a storage, computing or AI provider may access the datasets or derived research
     results solely as your processor and only as far as necessary. The provider may not retain them beyond the
     processing, use them for model training or improvement, use them for its own purposes, or make them available to
@@ -63,8 +64,8 @@ on them.
 
 ## Which document names which source
 
-This table covers Binance and Tardis only; other providers that the documents name are listed under
-[Not confirmed](#not-confirmed). It comes from a keyword search, so it shows which sources a document names. Naming a
+This table covers Binance and Tardis only. Other names found in the documents are under
+[Not confirmed](#not-confirmed); that list may be incomplete. The table comes from a keyword search, so it shows which sources a document names. Naming a
 source does not prove that its data was used.
 
 | Document | Binance | Tardis |
@@ -87,10 +88,16 @@ source does not prove that its data was used.
 - The [Binance Terms of Use](https://www.binance.com/en/about-legal/terms), which both sets of Binance terms refer to,
   could not be read: the page returned no content.
 - Whether the API Market Data Terms linked above are the latest version. The developer site returned no content either.
-- Whether the API Market Data Terms cover the futures endpoints listed above. Clause 2.1 names the developer
-  documentation site "and associated endpoints", but does not name `fapi.binance.com` or `fstream.binance.com`.
-- Other providers. The documents mention the providers below. Whether they use data from them was not confirmed, and
-  the terms of these providers were not checked:
-  - `MIGRATION.md` mentions Glassnode.
-  - `rejected-studies/intraday.md` mentions Bitfinex, Bitstamp, CME, Coinbase and Kraken.
-  - `rejected-studies/market-regime.md` mentions Amberdata, CoinGlass, CryptoQuant, Glassnode and Kaiko.
+- Whether the API Market Data Terms cover the futures endpoints listed above. Clause 2.1 says the
+  datasets are made available through the developer documentation site, "including but not limited to" the spot REST
+  market data page "and associated endpoints". It does not name `fapi.binance.com` or `fstream.binance.com`.
+- Other providers and platforms. The documents mention the names below. Whether they use data from them was not
+  confirmed, and the terms of these providers were not checked. The list comes from a keyword search and may be
+  incomplete. Some names may be there for another reason: TradingView may only be mentioned as a platform, FTX only as
+  an event, and arXiv and SSRN only in citations.
+  - `MIGRATION.md`: Glassnode, TradingView.
+  - `rejected-studies/intraday.md`: Bitfinex, Bitstamp, CME, Coinbase, Kraken, TradingView.
+  - `rejected-studies/market-regime.md`: Amberdata, arXiv, CFTC, CoinGlass, CryptoQuant, FTX, Glassnode, Kaiko, SSRN,
+    TradingView.
+  - `rejected-studies/microstructure.md`: TradingView.
+  - `rejected-studies/trade-plan-4h.md`: TradingView.
