@@ -98,6 +98,8 @@ here generates buy or sell signals.
 Publishing the tests that killed a design is more useful than publishing the
 design.
 
+Data sources and their terms: [`DATA-SOURCES.md`](./btc-trading-assistant/research/DATA-SOURCES.md).
+
 ### Shared limitations
 
 - **PineTS is not TradingView.** It is a third-party reimplementation of the
@@ -127,4 +129,8 @@ them there is no way to tell which version the report is even about:
 
 ## Licence
 
-MPL-2.0. See [`LICENSE`](./LICENSE).
+- **Research documents**, everything under
+  [`btc-trading-assistant/research/`](./btc-trading-assistant/research/): [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/).
+- **Everything else**: MPL-2.0. See [`LICENSE`](./LICENSE). This includes
+  `btc-trading-assistant/tools/microstructure/research/`, which is a code directory and not the research directory
+  above.

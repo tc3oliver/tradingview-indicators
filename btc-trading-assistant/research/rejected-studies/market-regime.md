@@ -1,5 +1,7 @@
 # Market regime — condensed research record
 
+Licence: [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/). Data sources and their terms: [DATA-SOURCES.md](../DATA-SOURCES.md).
+
 This file replaces two deleted projects, `btc-4h-regime-engine` and
 `btc-4h-market-intelligence`. It is the permanent record of what was tested,
 what failed, and the small set of descriptive readings that survived. Git

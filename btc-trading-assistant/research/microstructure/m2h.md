@@ -1,5 +1,7 @@
 # M2-H — historical L2 retrospective validation
 
+Licence: [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/). Data sources and their terms: [DATA-SOURCES.md](../DATA-SOURCES.md).
+
 Permanent record of the BTC microstructure historical-replay study. The implementation
 (`btc-microstructure/historical/`, the replay UI, the backtest UI, ~12 GB of vendor
 archives) was deleted from the working tree after this file was written; it survives in

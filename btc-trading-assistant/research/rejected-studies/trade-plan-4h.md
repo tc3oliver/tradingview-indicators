@@ -1,5 +1,7 @@
 # TP1 — BTC 4H Trade Plan (rejected)
 
+Licence: [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/). Data sources and their terms: [DATA-SOURCES.md](../DATA-SOURCES.md).
+
 Condensed record of the BTC 4H Trade Planner study. Source directory
 `btc-4h-trade-planner/` was deleted after consolidation; git history is the
 archive (see §12).

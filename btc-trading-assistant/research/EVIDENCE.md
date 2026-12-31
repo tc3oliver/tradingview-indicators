@@ -1,5 +1,7 @@
 # Evidence
 
+Licence: [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/). Data sources and their terms: [DATA-SOURCES.md](./DATA-SOURCES.md).
+
 Everything this indicator claims, and everything it refuses to claim, traces to
 something in this directory.
 

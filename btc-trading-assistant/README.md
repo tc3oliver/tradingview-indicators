@@ -290,4 +290,7 @@ do not allow redistributing it.
 
 ## Licence
 
-MPL-2.0. See [`../LICENSE`](../LICENSE).
+- **Research documents**, everything under [`research/`](./research/): [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/). Data sources and their
+  terms: [`research/DATA-SOURCES.md`](./research/DATA-SOURCES.md).
+- **Everything else**: MPL-2.0. See [`../LICENSE`](../LICENSE). This includes `tools/microstructure/research/`, which
+  is a code directory and not the `research/` directory above.
